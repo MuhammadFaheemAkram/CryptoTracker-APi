@@ -1,0 +1,116 @@
+# CryptoTracker API Contract
+
+What the Android and iOS apps can rely on. Fields may be **added** at any time; existing ones are never renamed, retyped or removed within `/v1`. Example bodies live in [`tests/fixtures/contract/`](../tests/fixtures/contract/), and `tests/test_contract.py` keeps them identical to what the server really sends.
+
+Version: **v1, Phase 1** (2026-12-13).
+
+---
+
+## Rules for every response
+
+| Rule | Example | Why |
+| --- | --- | --- |
+| JSON keys are camelCase | `marketCap`, `change24hPct`, `sparkline7d` | What Kotlin and Swift developers write. Digits stay as they are: `24h`, not `24H`. |
+| **Money is text** | `"price": "67240.5"` | A JSON number is read as a double, which can't hold most decimals exactly. Parse it with `BigDecimal` (Kotlin) / `Decimal(string:)` (Swift). |
+| Money text is the shortest exact form | `"67240.5"`, `"0.0000241"`, `"1324500000000"` | No trailing zeros, never an exponent. Format it for people on the phone. |
+| Percentages and chart points are numbers | `"change24hPct": 2.41`, `"sparkline7d": [66182.571, …]` | Only drawn or displayed, never added up or sent back. A double is plenty. |
+| Times are ISO-8601 UTC with milliseconds | `"2026-12-13T12:00:30.000Z"` | Convert to the phone's own time zone for display. |
+| `null` means "not known / doesn't exist", never 0 | `"totalSupply": null`, `"quote": null` | A coin with no supply cap, or no price yet, is a real state. |
+| Unknown fields must be ignored | see `market_coins_future.json` | The server adds fields without a new version. Android: `ignoreUnknownKeys = true`; Swift's `Decodable` ignores them already. |
+
+## Errors
+
+Every error has one shape ([`error_not_found_v1.json`](../tests/fixtures/contract/error_not_found_v1.json)):
+
+```json
+{"detail": "No coin with the id 'bitcoin2'.", "code": "NOT_FOUND", "requestId": "…"}
+```
+
+- `code` is for code (switch on it); `detail` is for people and may change wording.
+- `VALIDATION_ERROR` adds `errors: [{field, location, message}]`.
+- `requestId` is also in the `X-Request-ID` header. Show or log it: it finds the request in the server logs.
+- `429 RATE_LIMITED` and `503 SERVER_BUSY` carry `Retry-After` (seconds).
+
+Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`.
+
+---
+
+## Market (public, no login)
+
+### `GET /v1/market/coins`
+
+Every listed coin, by market-cap rank (coins without a rank last; ties by id). Fixture: [`market_coins_v1.json`](../tests/fixtures/contract/market_coins_v1.json).
+
+```json
+{
+  "currency": "USD",
+  "coins": [
+    {
+      "id": "bitcoin",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "rank": 1,
+      "marketCap": "1324500000000",
+      "volume24h": "42180000000",
+      "circulatingSupply": "19710000",
+      "totalSupply": "21000000",
+      "allTimeHigh": "73750.07",
+      "sparkline7d": [66182.571, 66036.131, "…", 67240.5],
+      "quote": {
+        "price": "67240.5",
+        "change24hPct": 2.41,
+        "source": "seed",
+        "updatedAt": "2026-12-13T12:00:30.000Z"
+      }
+    }
+  ]
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `currency` | text | The currency of every amount in the body. Always `USD` until Phase 6. |
+| `id` | text | Stable forever. Store this, never the symbol (MATIC became POL; the id `matic-network` didn't change). |
+| `symbol` | text | Upper-case. |
+| `rank` | int or null | |
+| `marketCap`, `volume24h`, `circulatingSupply`, `allTimeHigh` | money text | |
+| `totalSupply` | money text or null | null = no fixed supply. |
+| `sparkline7d` | numbers | Oldest first. May be empty. |
+| `quote` | object or null | null = no price yet. |
+| `quote.price` | money text | Always above 0. |
+| `quote.change24hPct` | number | Percent: `2.41` = +2.41 %. |
+| `quote.source` | text | `seed` now; later `simulated`, `coinbase`, `coingecko`. Treat unknown values as "some source". |
+| `quote.updatedAt` | time | When the price was true, not when it was sent. |
+
+Headers:
+- `ETag: "mk-…"`: send it back as `If-None-Match` to get `304 Not Modified` with no body.
+- `Cache-Control: public, max-age=5`: OkHttp's and URLSession's caches may reuse it for 5 s.
+
+### `GET /v1/market/coins/{id}`
+
+One coin, **listed or not** (a coin you hold must still have a name after it's delisted). Same coin shape, wrapped: `{"currency": "USD", "coin": {…}}`. Fixture: [`market_coin_v1.json`](../tests/fixtures/contract/market_coin_v1.json). Unknown id → `404 NOT_FOUND`; an id longer than 64 characters → `422`.
+
+---
+
+## Accounts
+
+Signing in is optional: the market works without it. From Phase 6 an account keeps the watchlist, portfolio and alerts.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/auth/register` | JSON `{name, email, password}` | `201` + account · `409 EMAIL_TAKEN` · `429` (10/min per IP) |
+| `POST /v1/auth/login` | **form** `username=<email>&password=…` | `200 {access_token, token_type, expires_in, refresh_token, refresh_expires_in}` · `401` · `429` (20/min per IP, 5/min per email) |
+| `POST /v1/auth/refresh` | JSON `{"refresh_token": …}` | `200` new pair; the old refresh token stops working. Reusing an old one ends that login (`401`). |
+| `POST /v1/auth/logout` | JSON `{"refresh_token": …}` | `204`, always |
+| `GET /v1/me` | `Authorization: Bearer <access_token>` | `{id, email, name, createdAt}` |
+| `PATCH /v1/me` | `{"name": …}` | the account |
+
+Token fields are snake_case (the OAuth2 standard names them). Access tokens last 60 minutes, refresh tokens 30 days. Everything under `/v1/me` and `/v1/auth` is `Cache-Control: private, no-store`.
+
+---
+
+## For the app phases (7A)
+
+- Decode money with an exact type: `BigDecimal(text)` / `Decimal(string: text)`. Android's domain keeps `Double` for drawing; convert there, not in the DTO.
+- Test the DTOs against all four fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
+- The apps' existing seed DTOs are snake_case and flat (`current_price`); the server's are camelCase with a nested `quote`. New DTOs, same mappers' job: `toCoin()` and `toQuote()`.

@@ -1,0 +1,17 @@
+# Virtual environment (recreate with: python3.15 -m venv .venv)
+.venv/
+
+# Secrets / local settings (.env holds the database URLs, the JWT secret and the demo password)
+.env
+secrets/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

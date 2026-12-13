@@ -1,0 +1,12 @@
+# Runtime dependencies (pinned: the same versions as FlagKit).
+# Later phases add theirs when they need them: redis + arq (Phase 2/3),
+# websockets (Phase 3, the exchange feed), OpenTelemetry (Phase 8).
+fastapi[standard]==0.165.0
+uvicorn==0.54.0
+SQLAlchemy[asyncio]==2.1.9
+asyncpg==0.32.0
+alembic==1.20.1
+pydantic==2.14.4
+pydantic-settings==2.16.3
+pwdlib[argon2]==0.4.2
+PyJWT==2.15.1

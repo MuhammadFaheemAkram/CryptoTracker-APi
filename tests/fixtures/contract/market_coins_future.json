@@ -1,0 +1,43 @@
+{
+  "currency": "USD",
+  "marketStatus": "open",
+  "coins": [
+    {
+      "id": "bitcoin",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "rank": 1,
+      "marketCap": "1324500000000",
+      "volume24h": "42180000000",
+      "circulatingSupply": "19710000",
+      "totalSupply": "21000000",
+      "allTimeHigh": "73750.07",
+      "sparkline7d": [66182.571, 67240.5],
+      "logoUrl": "https://example.com/bitcoin.png",
+      "tags": ["layer-1"],
+      "quote": {
+        "price": "67240.5",
+        "change24hPct": 2.41,
+        "source": "coinbase",
+        "updatedAt": "2026-12-13T12:00:30.000Z",
+        "exchangeTime": "2026-12-13T12:00:29.987Z",
+        "stale": false
+      }
+    },
+    {
+      "id": "brand-new-coin",
+      "symbol": "NEW",
+      "name": "Brand New Coin",
+      "rank": null,
+      "marketCap": "0",
+      "volume24h": "0",
+      "circulatingSupply": "1000000",
+      "totalSupply": null,
+      "allTimeHigh": "0",
+      "sparkline7d": [],
+      "logoUrl": null,
+      "tags": [],
+      "quote": null
+    }
+  ]
+}

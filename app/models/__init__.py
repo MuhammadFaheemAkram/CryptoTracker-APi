@@ -1,0 +1,22 @@
+"""
+Every model, imported in one place.
+
+Importing `app.models` registers every table on Base.metadata, which is what
+Alembic's autogenerate and the tests' create_all() read.
+"""
+
+from app.models.base import Base
+from app.models.coin import COIN_ID_PATTERN, Coin, LatestQuote
+from app.models.rate_limit import RateLimitCounter
+from app.models.refresh_token import RefreshToken
+from app.models.user import User
+
+__all__ = [
+    "Base",
+    "COIN_ID_PATTERN",
+    "Coin",
+    "LatestQuote",
+    "RateLimitCounter",
+    "RefreshToken",
+    "User",
+]

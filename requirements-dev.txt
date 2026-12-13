@@ -1,0 +1,7 @@
+-r requirements.txt
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pyflakes==4.1.0
+# Property-based tests (tests/test_money.py): thousands of generated decimals
+# must survive "text -> Decimal -> text" unchanged.
+hypothesis==6.170.35

@@ -1,0 +1,76 @@
+"""
+THE CONTRACT WITH THE APPS (docs/API_CONTRACT.md).
+
+tests/fixtures/contract/ holds JSON bodies the Android and iOS apps will copy
+into their own tests in 7A and decode:
+
+    market_coins_v1.json       exactly what GET /v1/market/coins sends today
+    market_coin_v1.json        exactly what GET /v1/market/coins/bitcoin sends
+    error_not_found_v1.json    the one error shape (requestId fixed for the file)
+    market_coins_future.json   hand-written: a LATER server, with fields the
+                               apps don't know yet and every nullable field
+                               null. The apps must decode it without failing.
+
+The tests below make the server's real output equal to the v1 files. So a
+change to the wire can't happen by accident: the test fails, and whoever
+changed it either fixes the code or regenerates the files ON PURPOSE (and the
+diff shows the apps' developers exactly what moved):
+
+    UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
+"""
+
+import json
+import os
+from pathlib import Path
+
+from app.schemas import MarketCoinsResponse
+from tests.conftest import API
+
+CONTRACT_DIR = Path(__file__).resolve().parent / "fixtures" / "contract"
+UPDATING = os.environ.get("UPDATE_CONTRACT") == "1"
+
+
+def read_fixture(name: str) -> dict:
+    with open(CONTRACT_DIR / name, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def check_against_fixture(name: str, body: dict) -> None:
+    if UPDATING:
+        with open(CONTRACT_DIR / name, "w", encoding="utf-8") as file:
+            json.dump(body, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+    assert body == read_fixture(name), f"The wire changed: see the docstring of {__name__} to update {name} on purpose."
+
+
+async def test_the_coin_list_is_exactly_the_v1_fixture(client, market):
+    response = await client.get(f"{API}/market/coins")
+    check_against_fixture("market_coins_v1.json", response.json())
+
+
+async def test_one_coin_is_exactly_the_v1_fixture(client, market):
+    response = await client.get(f"{API}/market/coins/bitcoin")
+    check_against_fixture("market_coin_v1.json", response.json())
+
+
+async def test_the_error_shape_is_the_v1_fixture(client, market):
+    response = await client.get(f"{API}/market/coins/bitcoin2", headers={"X-Request-ID": "contract-example"})
+    check_against_fixture("error_not_found_v1.json", response.json())
+
+
+def test_the_future_fixture_is_a_superset_a_tolerant_client_can_read():
+    """
+    Our own response model is a tolerant reader too (Pydantic ignores unknown
+    fields by default): if IT can't read the future file, the file is wrong,
+    not the apps.
+    """
+    future = read_fixture("market_coins_future.json")
+    parsed = MarketCoinsResponse.model_validate(future)
+    assert len(parsed.coins) == 2
+    assert parsed.coins[1].quote is None
+    assert parsed.coins[1].total_supply is None
+    assert parsed.coins[1].rank is None
+    # ...and it really does contain fields v1 clients have never seen.
+    assert "marketStatus" in future
+    assert "logoUrl" in future["coins"][0]
+    assert "exchangeTime" in future["coins"][0]["quote"]

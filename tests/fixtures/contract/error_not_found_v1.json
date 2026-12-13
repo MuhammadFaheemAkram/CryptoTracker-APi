@@ -1,0 +1,5 @@
+{
+  "detail": "No coin with the id 'bitcoin2'.",
+  "code": "NOT_FOUND",
+  "requestId": "contract-example"
+}

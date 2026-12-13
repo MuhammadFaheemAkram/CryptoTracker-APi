@@ -1,0 +1,223 @@
+# CryptoTracker API Roadmap
+
+**Project:** the backend for CryptoTracker, a live crypto market, watchlist, portfolio and (new) price alerts app.
+- Android app: `~/AndroidStudioProjects/CryptoTracker` (Kotlin Flow showcase, Compose, Hilt, Room, DataStore)
+- iOS app: `~/BitFuse/iOS/CryptoTracker` (Combine showcase, SwiftUI, SwiftData, UserDefaults)
+
+**Stack:** async FastAPI, SQLAlchemy 2 with `AsyncSession` and asyncpg, Alembic, PostgreSQL 18 (plain Postgres.app), Redis + arq, pytest. Core (config, logging, error format, auth, plain-ASGI middleware) ported from FlagKit in Phase 1; tracing comes in Phase 8. New library: `websockets` (the client that talks to the exchange).
+
+**Ports (so nothing clashes with the other backends):**
+- API: **8016**
+- Redis: db **1** (tests use db **3**)
+- Docker (Phase 8): PostgreSQL on **5456**, nginx on **8096**, Jaeger UI on **16696**
+
+**Status:**
+- Plan **approved on 2026-12-13** with every recommended decision (the list at the end of this file).
+- **Phase 1 built** (2026-12-13), waiting for review:
+  - foundation and accounts ported from FlagKit, everything under ONE prefix `/v1`; privacy by path (`/v1/me…`, `/v1/auth…` are `private, no-store`);
+  - exact money: `NUMERIC(38, 18)`, `Decimal`, shortest exact text on the wire, a strict parser for Phase 6; the 28-digit `Decimal` context trap found and fixed; our own camelCase rule (Pydantic's makes `change24HPct`);
+  - `coins` (text ids, never deleted, `is_listed`) + `quotes_latest`, seeded from the apps' 32 coins (iOS's file + Android's fixed SHIB sparkline; the seed check refuses a flat week);
+  - `GET /v1/market/coins` and `/coins/{id}`: one SQL statement, nested `quote` (or `null`), content ETag + 304, `public, max-age=5`;
+  - `docs/API_CONTRACT.md` + contract fixtures equal to the real output, and a "future" fixture for tolerant readers.
+
+  109 tests (incl. Hypothesis over every storable amount); mutation check 15/16 (the survivor is equivalent). See [PHASE_1_SUMMARY.md](PHASE_1_SUMMARY.md).
+  - **Changed in Phase 1:** auth and account routes are `/v1/auth/…` and `/v1/me` (the sketch below had no prefix); the coin column is `is_listed` (delisted coins stay findable by id); the quote is nested in each coin.
+
+---
+
+## Why CryptoTracker, and What It Teaches
+
+This is the 10th backend. The focus is still **backend expertise**.
+
+| Project | What it taught |
+| --- | --- |
+| SpendWise (sync) | Auth and refresh tokens; data owned by one user; money; SQL aggregation; a scheduler; production basics |
+| Evently (async) | The event loop; races on shared rows; idempotency keys; outbox + worker; rate limits; SSE + LISTEN/NOTIFY |
+| Momentum (async) | Offline two-way sync; calendars; analytics at scale; Redis, arq; ETag/If-Match; Docker; Prometheus |
+| ConnectHub (async) | Per-viewer data; feeds (fan-out); hot counters; FCM push; Socket.IO chat; media uploads; moderation |
+| DevJourney (async) | A CMS with versioned releases; catalog deltas; a learning graph; search ranking; tracing; partitioning |
+| RoamReady (async) | PostGIS; shared trips with roles; fractional ordering; route algorithms; offline packs; a resilient third-party client |
+| TrackLite (async) | A write-heavy ingestion API; exactly-once from retries; partitions; rollups; funnels; data governance |
+| FlagKit (async) | A read-heavy control plane; snapshots and 304s; SSE propagation in milliseconds; outbox; a spec shared by three languages |
+| **CryptoTracker** (async) | **A real-time market data pipeline: one noisy upstream in, thousands of phones out, every price fresh, every number exact** |
+
+Every earlier stream was *rare events* (a flag changed, a seat was sold). Here the data never stops: Bitcoin alone trades many times a second. What is new:
+
+1. **Consuming someone else's real-time feed.** The server keeps ONE WebSocket connection to an exchange for all users (not one per phone). It must survive disconnects, silence (connection open but no data), gaps, bad ticks and coin renames (MATIC → POL, RNDR → RENDER are in the seed today), and say honestly when a price is stale.
+2. **A single writer with a hot standby.** Exactly one **ingester** process owns the market (like the apps' `PriceTicker` singleton). A second one waits; a PostgreSQL advisory lock decides who leads, and we measure how long prices stop when the leader is killed.
+3. **Fan-out with conflation and backpressure.** One upstream tick must reach thousands of sockets. A phone on a slow network must never slow the others. "Latest value wins" (exactly what `StateFlow` and `CurrentValueSubject` do in the apps) is now done on the server, per connection, at the speed each phone asked for.
+4. **A real WebSocket protocol, both directions.** SSE (Evently, FlagKit) only talks one way. Here the phone says *which* coins it is looking at and *how often* it wants updates (the apps' 1 s / 2 s / 5 s / Paused setting), so the server sends only that. Sequence numbers, snapshots on subscribe, heartbeats, graceful drain.
+5. **Time series.** Ticks become 1-minute OHLC candles, rolled up to hours and days, kept in partitions with retention, with gaps found and backfilled from the exchange. Charts for 1D / 7D / 1M / 1Y read the right resolution in milliseconds.
+6. **Money that is exact.** `NUMERIC` in the database, `Decimal` in Python, decimal **strings** on the wire (what Coinbase and Kraken do; the iOS app already does). A portfolio becomes a **transaction ledger** with FIFO cost basis and realized / unrealized profit.
+7. **Real currencies.** Both apps say "prices are reformatted, never re-rated" (EUR shows the USD number with a € sign). Daily FX rates fix that, and every transaction remembers its own currency, which fixes the "buy price has no currency" gap both apps document.
+8. **Price alerts that fire once.** "Tell me when BTC goes above $70,000": checked on every tick for every user, cheaply (a sorted index, not a loop over all alerts), fired exactly once even when the price jumps over the line between two ticks, and delivered by FCM push when the app is closed.
+
+---
+
+## What the Apps Have Today (from their code, 2026-12-13)
+
+Both apps are finished at **Phase 6**, clean on `main` and in sync with `origin`. They were built as reactive-streams showcases with a **simulated market**: no backend, no network. The design is already ready for one: both say "a real WebSocket behind the same interface; the pipelines should not change shape at all" in their roadmaps.
+
+| | Android | iOS |
+| --- | --- | --- |
+| Market source | `FakeMarketApiService` reads `assets/coins_seed.json` (600 ms delay) | `FakeMarketService` reads `coins_seed.json` |
+| Live prices | `PriceTicker`: `StateFlow<Map<CoinId, Quote>>`, random walk pulled back to the seed price, per-coin volatility from the seed's 7-day sparkline | `PriceTicker`: `CurrentValueSubject`, same model |
+| Catalogue | 32 coins (BTC … VET), CoinGecko `/coins/markets` shape, snake_case | Same 32 coins and values |
+| Money | `Double` (rounded with `BigDecimal` only at display) | `Decimal`, money as **strings** in the JSON |
+| Watchlist | Room `watch_items(coin_id PK, added_at)`, newest first, no reorder | SwiftData `WatchItem(coinID unique, addedAt, sortIndex)`, **drag to reorder** |
+| Portfolio | Room `holdings(id Long autoincrement, coin_id, amount, buy_price, created_at)`; no sell, no currency | SwiftData `HoldingRecord(id UUID, …)`; no sell, no currency |
+| Coin detail chart | `Live` (ticks since the screen opened, 60 max) and `7D` (seed sparkline) | Same: `live` and `week` |
+| Settings | Currency USD / EUR / GBP / JPY (format only), tick interval 1 s / 2 s / 5 s / Paused, appearance (DataStore) | Same three (UserDefaults); interval names fast / standard / relaxed / paused |
+| Accounts | None | None |
+| Tests | 353 JVM + 97 instrumented | 239 in 37 suites |
+
+Differences the backend has to settle once for both: money type (Double vs Decimal), holding ids (Long vs UUID), watchlist order (newest first vs user order).
+
+---
+
+## Technical Decisions
+
+- **The server owns the market.** Apps never talk to an exchange. One upstream connection serves every user, the API keys (if any) stay on the server, and alerts can fire while every phone is asleep.
+- **Three kinds of process**, each with one job:
+  - `api` (many copies): REST + the apps' WebSockets. Holds no market state of its own.
+  - `ingester` (one active + one standby): reads the exchange, keeps the latest quote per coin, builds candles, runs the alert engine. Leader chosen by a PostgreSQL advisory lock.
+  - `worker` (arq): catalogue refresh, FX rates, candle rollups, retention, backfill, push delivery.
+- **Redis between them:** a hash with the latest quote per coin (the snapshot), one pub/sub channel for quote batches, a cache for charts. Losing a tick message is fine (the next one replaces it, and every subscribe starts with a snapshot). Losing an **alert** is not, so alerts go through an **outbox** (FlagKit's pattern).
+- **The feed is an interface** (`MarketFeed`). Three implementations:
+  - `SimulatedFeed`: the apps' random walk ported to Python, with a seeded random generator. Default for tests and offline development, and a demo mode.
+  - `CoinbaseFeed`: live prices from Coinbase's public WebSocket ticker channel (no account needed; to confirm in Phase 3).
+  - `PollingFeed`: for coins with no live product on the exchange, prices polled every ~60 s from CoinGecko, marked with their source and age.
+- **Catalogue data** (rank, market cap, volume, supply, all-time high) from CoinGecko's `/coins/markets` every 5 minutes: the exact payload the apps' DTOs were modelled on. The free "demo" key goes in `.env` (you create it; it never goes in git).
+- **Coin ids never change** (`bitcoin`, `matic-network`); symbol and name can. The apps' stored stars and holdings keep working through a rename.
+- **Money:** `NUMERIC` columns, `Decimal` in Python, decimal strings on the wire (`"67240.50"`), percentages as JSON numbers. Rounding happens only for display, on the phone.
+- **Public market, private data.** Market endpoints and the price stream need no login (cacheable, the app works on first launch). Watchlist, portfolio, alerts and settings need an account (JWT + refresh, as before). At first sign-in the phone uploads its local stars and holdings once (idempotent), so nobody loses data by signing in.
+- **The client stream is a plain WebSocket** (`/v1/ws`) with a small written protocol (`docs/STREAM_PROTOCOL.md`), not Socket.IO. Both apps' HTTP clients have WebSocket support built in (OkHttp, `URLSessionWebSocketTask`).
+- **Times:** ISO-8601 UTC with milliseconds on the wire, as in every earlier project. Candles are keyed by the **exchange's** trade time, not the time we received it.
+
+---
+
+## Data Model (first sketch)
+
+- `users`, `refresh_tokens`, `devices` (FCM tokens) (ported)
+- `coins` (id, symbol, name, rank, market_cap, volume_24h, circulating_supply, total_supply?, ath, updated_at, active)
+- `coin_sources` (coin_id, venue `coinbase` / `coingecko` / `simulated`, product id `BTC-USD`, priority, enabled)
+- `quotes_latest` (coin_id, price, change_24h_pct, source, exchange_time, received_at, seq): the durable copy of the Redis snapshot, written every few seconds
+- `candles_1m` partitioned by day; `candles_1h`; `candles_1d` (coin_id, bucket_start, open, high, low, close, volume, trades)
+- `fx_rates` (date, base `USD`, quote `EUR`, rate)
+- `watchlist_items` (user_id, coin_id, position text (fractional order), added_at)
+- `portfolio_transactions` (id UUID from the phone, user_id, coin_id, type BUY / SELL / TRANSFER_IN, amount, price, fee, currency, usd_rate, executed_at, note, deleted_at)
+- `user_settings` (currency, appearance)
+- `price_alerts` (id, user_id, coin_id, kind PRICE_ABOVE / PRICE_BELOW / CHANGE_24H, threshold, repeat, status ACTIVE / TRIGGERED / PAUSED, last_triggered_at)
+- `alert_events`, `notifications`, `outbox`
+
+---
+
+## API (first sketch)
+
+**Market (public, cacheable):** `GET /v1/market/coins` (catalogue + latest quote, ETag) · `GET /v1/market/coins/{id}` · `GET /v1/market/quotes` (snapshot + `seq`) · `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL` · `GET /v1/fx`
+
+**Stream:** `GET /v1/ws` (WebSocket). Phone → server: `subscribe {coins, throttleMs}`, `unsubscribe`, `auth {token}` (optional, for alert messages), `ping`. Server → phone: `hello`, `snapshot {seq, quotes}`, `quotes {seq, quotes}`, `alert`, `pong`, `error {code}`, `closing {reason, retryMs}`.
+
+**Auth:** `POST /auth/register|login|refresh|logout` · `GET /me` · `POST|DELETE /me/devices`
+
+**Watchlist:** `GET /me/watchlist` · `PUT /me/watchlist/{coinId}` (star, idempotent) · `DELETE /me/watchlist/{coinId}` · `POST /me/watchlist/{coinId}/move` · `POST /me/watchlist/import`
+
+**Portfolio:** `GET|POST /me/portfolio/transactions` · `PATCH|DELETE /me/portfolio/transactions/{id}` · `GET /me/portfolio` (positions, totals, P/L, in a currency) · `GET /me/portfolio/history?range=` · `POST /me/portfolio/import`
+
+**Alerts:** `GET|POST /me/alerts` · `PATCH|DELETE /me/alerts/{id}` · `GET /me/notifications`
+
+**Settings:** `GET|PATCH /me/settings`
+
+---
+
+## Phases
+
+Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES / ROADMAP updates, real measurements where the phase is about speed, and a **review stop**. Nothing is committed before your review.
+
+### Backend
+
+1. **Foundation, accounts and the coin catalogue.**
+   - Project setup, config, structured logging, the error format, plain-ASGI middleware, auth with refresh tokens (ported from FlagKit).
+   - The money rules in code: `NUMERIC`, `Decimal`, a `DecimalString` schema type that refuses floats and `NaN`, written once and used everywhere.
+   - `coins` seeded from the apps' own `coins_seed.json` (same 32 ids, so the apps' stored stars and holdings still match).
+   - `GET /v1/market/coins` and `/coins/{id}` with seed prices, content ETag and 304, no login needed.
+   - `docs/API_CONTRACT.md` plus JSON fixtures that the app phases will decode in their own tests.
+2. **The market engine (ingester) with a simulated market.**
+   - The `MarketFeed` interface and `SimulatedFeed`: the apps' walk (per-coin volatility, pull back to the anchor, 24 h baseline) ported to Python, reproducible with a seed.
+   - `python -m app.ingester`: leader election with a PostgreSQL advisory lock; the standby takes over when the leader dies.
+   - Market state in memory (latest quote + sequence number per coin); conflated batches published every 250 ms with only the coins that moved.
+   - Redis snapshot hash + pub/sub; `quotes_latest` written every few seconds; `GET /v1/market/quotes`; feed health in `/ready`.
+   - Measured: failover gap after `kill -9`, CPU per 1,000 ticks/s.
+3. **Real market data.**
+   - `CoinbaseFeed`: subscribe, heartbeats, reconnect with jittered backoff, a watchdog for a silent connection, resubscribe, gap detection, exchange time vs received time.
+   - `coin_sources` mapping built from the exchange's product list; coins without a live product fall back to `PollingFeed`; every quote says its `source` and age, and goes `stale` after 60 s.
+   - Catalogue refresher (worker, every 5 min) from CoinGecko with a token bucket for the free tier, `429` + `Retry-After` handled, the last good data kept; renames handled without changing ids.
+   - A bad-tick filter (a jump far outside the coin's normal move must be confirmed by the next tick).
+   - Tests never touch the internet: recorded exchange messages replayed, and a fake exchange WebSocket server that disconnects, goes silent and skips sequence numbers. One opt-in live test.
+4. **The live stream to the apps (WebSocket).**
+   - `/v1/ws` and `docs/STREAM_PROTOCOL.md` v1: subscribe to the coins on screen (or `all`) at a `throttleMs` of 1,000 / 2,000 / 5,000 (the apps' setting); Paused = unsubscribe.
+   - One Redis subscription per process (a `QuoteHub`, like FlagKit's `RevisionHub`); a latest-value buffer per connection, sent at that connection's pace.
+   - Snapshot on subscribe (subscribe first, then read, so nothing is missed), sequence numbers so a phone can spot a gap and ask again.
+   - Backpressure: a slow phone gets conflated, then closed with `slow_consumer`; it never delays anyone else. Heartbeats, size limits, connection caps per process and per IP.
+   - Graceful drain on deploy (`closing` + random retry), reconnect storms measured.
+   - Measured: 2,000 sockets; exchange tick → phone latency p50 / p99; memory per socket; CPU per 1,000 sockets.
+5. **Candles and charts.**
+   - The ingester builds 1-minute OHLCV candles from ticks (late ticks still update their minute: upsert with `LEAST` / `GREATEST`).
+   - `candles_1m` in daily partitions (TrackLite's way), rolled up to hours and days by the worker; retention drops old minute partitions.
+   - Gap detection and backfill from the exchange's REST candles (rate-limited), including a first-run backfill of history.
+   - `GET /v1/market/coins/{id}/chart?range=…`: the right resolution for the range, at most ~300 points, cached in Redis until the next candle closes. `LIVE` returns the last hour of minutes so the app's live chart starts full instead of empty.
+   - The 24 h change from the candle 24 hours ago and the 7-day sparkline from hourly candles (both replace seed values).
+6. **Your data: watchlist, portfolio ledger, real currencies.**
+   - Watchlist: star / unstar (idempotent), user order with fractional positions (RoamReady's way), one-time import of the phone's local stars.
+   - Portfolio as a transaction ledger: BUY / SELL / TRANSFER_IN with fee, currency and time; ids made on the phone (UUID), so a retried create never duplicates.
+   - Positions on the server: FIFO lots, realized P/L on sells, unrealized P/L from the live price, average cost. Selling more than you hold → `409 INSUFFICIENT_BALANCE`, with a race test that fails without its lock.
+   - FX rates (USD → EUR / GBP / JPY) fetched daily by the worker from a free ECB-based source; every transaction stores the USD rate of its day; `GET /me/portfolio?currency=EUR` converts properly.
+   - Portfolio value history (`/history?range=`) from positions over time × candles: the heaviest SQL of the project, cached.
+   - Settings sync (currency, appearance). The tick interval stays per device.
+   - (If this phase is too big at review time, it splits into 6A watchlist + settings + FX and 6B the ledger.)
+7. **Price alerts and push notifications.**
+   - Alerts: above / below a price, or a 24 h move of ±N %; one-shot or re-arming (with hysteresis so a price wobbling on the line doesn't spam); a limit per user.
+   - The alert engine inside the ingester: per coin, thresholds kept sorted; a move from p0 to p1 finds every crossed threshold with a binary search, even when the price jumps over one between ticks. Index updated through Redis when alerts change.
+   - Fires exactly once: a conditional `UPDATE … WHERE status = 'ACTIVE' RETURNING` + an outbox row in the same transaction → worker → FCM push + an in-app notification. Device token lifecycle as in ConnectHub.
+   - No alert storm after an outage: crossings are not fired from stale prices; the first fresh price is checked once.
+   - The `alert` message on the WebSocket when the app is open (after `auth`).
+   - Measured: 100,000 alerts in memory, the cost per tick; trigger → push sent p50.
+8. **Production.**
+   - Docker Compose: db 5456, redis, api ×2, ingester ×2 (leader + standby), worker, nginx 8096 (WebSocket upgrade), Jaeger 16696.
+   - Chaos: `kill -9` the leading ingester, restart Redis, silence the exchange, rolling-restart the API under 4,000 sockets; every socket back and up to date.
+   - Metrics that matter for a market: feed lag (exchange time → published), fan-out lag, conflated / dropped counts, slow consumers, candle gaps; OTEL tracing (from FlagKit).
+   - Schemathesis fuzzing of the REST API, a WebSocket fuzz of the protocol, final load test, docs.
+
+### Android integration (CryptoTracker Android, branch `feature/api-binding`)
+
+The repo's roadmap ends at Phase 6, so the integration is **7A / 7B** (as in TrackLite and FlagKit). The app's design and its pipelines stay; only what feeds them changes.
+
+- **7A: the real backend over REST, and accounts.**
+  - Retrofit + OkHttp behind the existing `MarketApiService` (it was shaped as a Retrofit service on purpose); the fake moves to tests.
+  - Catalogue and prices from the server; coin detail gets real ranges (Live, 1D, 7D, 1M, 1Y) from the chart endpoint.
+  - "Sign in to sync" in Settings (the market works without it); watchlist and portfolio backed by the server with Room as the offline cache; the one-time import at first sign-in.
+  - Holdings become transactions: Room migration 2 → 3 (UUID ids, currency, type), a **Sell** action in the holding editor.
+  - Real currency conversion with FX rates; decimal strings parsed with `BigDecimal` at the mapper.
+  - The simulated ticker stays for one more phase, now seeded from the server's snapshot.
+- **7B: live prices and alerts.**
+  - An OkHttp WebSocket stream behind the same `quotes: StateFlow<Map<CoinId, Quote>>`: the roadmap's own exercise ("if the pipelines change shape, the abstraction was wrong").
+  - Foreground only (`ProcessLifecycleOwner`); the tick interval setting becomes `throttleMs`; Paused unsubscribes; reconnect with backoff and jitter; a gap → new snapshot; a small "Live / Reconnecting / Delayed" indicator.
+  - Price alerts screen (create, list, pause, delete), FCM push, tapping a notification opens Coin Detail.
+
+### iOS integration (CryptoTracker iOS, branch `feature/api-binding`)
+
+Also **7A / 7B**, the same scope (Android is the spec). The differences: `URLSession` and `URLSessionWebSocketTask` behind the existing `MarketService` and the `CurrentValueSubject`; tokens in the Keychain; the server URL from an untracked `.xcconfig`; the drag-to-reorder watchlist maps straight onto the server's positions; `Decimal` money needs no change. Push on the simulator is checked as far as the simulator allows.
+
+---
+
+## Decisions for the Plan Review
+
+1. **CryptoTracker next, with the 8 backend phases above** (recommended), then Android 7A/7B, then iOS 7A/7B. Your reading of the list is right: the 12th app is a ConnectHub variant (same backend), NoteMind waits for the AI track, WeatherNow and PhotoGallery are small, and ModularHub / the starter kits get no backend.
+2. **The server owns the market** (recommended): one upstream connection, one ingester, fan-out to the phones. The alternative (each phone connects to an exchange itself) needs no backend, so it teaches nothing here and alerts couldn't fire while the app is closed.
+3. **Coinbase's public WebSocket for live prices + CoinGecko for the catalogue, with the simulated market kept** for tests, offline work and demos (recommended). Binance or Kraken would fit the same `MarketFeed` interface if you prefer one of them.
+4. **A plain WebSocket with our own small protocol** (recommended), because the phone has to send subscriptions and its speed. SSE (one direction) and Socket.IO (already done in ConnectHub) are the alternatives.
+5. **Market public, account only for sync**, with a one-time import of the phone's local stars and holdings at first sign-in (recommended). The simpler alternative is a login screen at launch, as in the earlier apps.
+6. **Portfolio as a transaction ledger with Sell and FIFO profit** (recommended). The alternative keeps today's holdings as they are (buy lots only, no realized profit).
+7. **Real currency conversion with daily FX rates** (recommended), instead of keeping "formatted, never converted".
+8. **Plain PostgreSQL partitions for candles** (recommended), as in TrackLite. TimescaleDB would do rollups for us, but it is an extension Postgres.app doesn't ship, and doing it by hand is the lesson.
+9. **Money as decimal strings on the wire** (recommended). iOS already reads them; Android parses them with `BigDecimal` at the mapper and keeps `Double` only for drawing charts.

@@ -1,0 +1,87 @@
+"""
+FastAPI dependencies (dependency injection), carried over from FlagKit.
+
+WHO ARE YOU?
+    Authorization: Bearer <JWT access token>  ->  get_current_user()
+        401 no / bad token · 403 disabled account
+
+The market routes ask for NO user: they are public. Only /v1/me... (and from
+Phase 6 your watchlist, portfolio and alerts) depend on CurrentUser.
+
+ASYNC: every dependency here is `async def`. A plain `def` dependency would
+be sent to the thread pool on every request, a hop we don't need.
+
+Android analogy: Hilt. A route asks for `MarketServiceDep` and FastAPI builds
+the chain (database session -> service) for each request. FastAPI caches a
+dependency WITHIN one request: get_current_user and a service share the same
+database session.
+"""
+
+from typing import Annotated
+
+from fastapi import Depends
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.exceptions import UnauthorizedError
+from app.core.security import InvalidTokenError, decode_access_token
+from app.models import User
+from app.repositories import UserRepository
+from app.services import AuthService, MarketService, MeService
+from app.services.auth_service import refuse_disabled
+
+# "An AsyncSession, created by get_db()".
+DbSession = Annotated[AsyncSession, Depends(get_db)]
+
+
+# Reads "Authorization: Bearer <token>". tokenUrl adds Swagger's "Authorize"
+# button. auto_error=False: we raise OUR 401 (the one error shape).
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.api_v1_prefix}/auth/login", auto_error=False)
+
+INVALID_TOKEN_MESSAGE = "Invalid or expired token. Please log in again."
+
+
+async def get_current_user(
+    db: DbSession,
+    token: Annotated[str | None, Depends(oauth2_scheme)],
+) -> User:
+    """The bearer token -> the logged-in User (loaded fresh on every request)."""
+    if token is None:
+        raise UnauthorizedError("Not authenticated. Log in and send 'Authorization: Bearer <token>'.")
+
+    try:
+        user_id = decode_access_token(token)  # microseconds of CPU: fine on the loop
+    except InvalidTokenError:
+        raise UnauthorizedError(INVALID_TOKEN_MESSAGE)
+
+    user = await UserRepository(db).get_by_id(user_id)
+    if user is None:
+        raise UnauthorizedError(INVALID_TOKEN_MESSAGE)
+    refuse_disabled(user)
+    return user
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+# ------------------------------------------------------------------ services
+
+
+async def get_auth_service(db: DbSession) -> AuthService:
+    return AuthService(db)
+
+
+async def get_me_service(db: DbSession, user: CurrentUser) -> MeService:
+    return MeService(db, user)
+
+
+async def get_market_service(db: DbSession) -> MarketService:
+    """No user: the market is public."""
+    return MarketService(db)
+
+
+AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+MeServiceDep = Annotated[MeService, Depends(get_me_service)]
+MarketServiceDep = Annotated[MarketService, Depends(get_market_service)]
