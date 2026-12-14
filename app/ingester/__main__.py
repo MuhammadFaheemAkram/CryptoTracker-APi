@@ -1,0 +1,91 @@
+"""
+THE INGESTER PROCESS: python -m app.ingester
+
+Run TWO of them (two terminals, or Docker in Phase 8): one leads, the other
+waits as a hot standby.
+
+    standby ──(gets the lock)──> leader ──(loses it / fenced)──> standby ...
+       ^                            |
+       └──────── SIGTERM ───────────┴──> final publish + persist, unlock, exit
+
+THREE KINDS OF PROCESS (docs/ROADMAP.md)
+  api        many copies; serves phones; holds no market of its own
+  ingester   this one: exactly ONE leads and owns the live market
+  worker     background jobs (Phase 3)
+The API never talks to a feed; it reads what the leader wrote to Redis.
+
+SIGNALS
+SIGTERM (Docker, systemd, a deploy) and SIGINT (Ctrl-C) set `stop`. A leader
+then sends its last prices and unlocks, so the standby takes over at once
+from exactly those prices: a deploy costs the market well under a second
+(measured in docs/PHASE_2_SUMMARY.md). A standby simply stops waiting.
+"""
+
+import asyncio
+import logging
+import signal
+
+from app.core.config import settings
+from app.core.logging import setup_logging
+from app.core.redis_client import make_redis
+from app.ingester.engine import MarketEngine
+from app.ingester.feeds import build_feed
+from app.ingester.leader import LeaderLock, LeadershipLost
+from app.market.snapshot import FencedError
+
+logger = logging.getLogger("app.ingester")
+
+REDIS_TIMEOUT_SECONDS = 1.0
+
+
+async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> None:
+    """Standby -> leader -> standby ... until `stop` is set. (The tests pass the test database.)"""
+    lock = LeaderLock(database_url or settings.database_url, wait_seconds=settings.lock_wait_seconds)
+    redis = make_redis(timeout_seconds=REDIS_TIMEOUT_SECONDS)
+    try:
+        while not stop.is_set():
+            # Wait for the lock OR the stop signal, whichever comes first.
+            waiting = asyncio.create_task(lock.acquire())
+            stopping = asyncio.create_task(stop.wait())
+            await asyncio.wait([waiting, stopping], return_when=asyncio.FIRST_COMPLETED)
+            stopping.cancel()
+            if not waiting.done():
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+                break
+
+            engine = MarketEngine(
+                lock,
+                redis,
+                feed_factory=build_feed,
+                publish_interval_seconds=settings.publish_interval_ms / 1000,
+                persist_interval_seconds=settings.persist_interval_seconds,
+                check_interval_seconds=settings.lock_check_seconds,
+            )
+            try:
+                await engine.run(stop)
+            except (LeadershipLost, FencedError) as error:
+                logger.warning("Stepped down: %s. Back to standby.", error)
+            finally:
+                await lock.release()
+    finally:
+        await lock.close()
+        await redis.aclose()
+        logger.info("Ingester stopped.")
+
+
+def main() -> None:
+    setup_logging(settings.log_level, settings.log_json)
+
+    async def with_signals() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
+        loop.add_signal_handler(signal.SIGINT, stop.set)
+        await run_ingester(stop)
+
+    asyncio.run(with_signals())
+
+
+if __name__ == "__main__":
+    main()

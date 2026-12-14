@@ -1,5 +1,6 @@
 # Runtime dependencies (pinned: the same versions as FlagKit).
-# Later phases add theirs when they need them: redis + arq (Phase 2/3),
+# Phase 2: redis (the market snapshot + pub/sub), pinned below 6 because arq
+# (Phase 3) needs redis-py < 6, as in FlagKit. Later phases add theirs: arq,
 # websockets (Phase 3, the exchange feed), OpenTelemetry (Phase 8).
 fastapi[standard]==0.165.0
 uvicorn==0.54.0
@@ -10,3 +11,4 @@ pydantic==2.14.4
 pydantic-settings==2.16.3
 pwdlib[argon2]==0.4.2
 PyJWT==2.15.1
+redis==5.3.1

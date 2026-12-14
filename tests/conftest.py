@@ -10,12 +10,19 @@ Shared test setup (pytest fixtures), carried over from FlagKit.
     moves the clock (frozen_clock.set("...")); the rate limiter and the
     seed's quote time read the same clock
 
+  - Redis database 3 (the dev server uses 1), emptied after every test, and
+    the API's market view forgotten: no test sees another's market
+  - catalogue_cache_seconds = 0: every request re-reads the catalogue
+    (tests that check the cache itself turn it back on)
+
 Clients:
   client          anonymous (the market needs nothing more)
   user_client     sara@example.com, logged in
 
 Fixtures:
   market          the seed's 32 coins loaded into the test database
+  redis           the test Redis client
+  redis_down      Redis unreachable for the rest of the test
 """
 
 import asyncio
@@ -29,13 +36,21 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 import app.core.clock as clock_module
 from app.core.config import settings
 from app.core.database import create_db_engine, get_db
+from app.core.redis_client import close_redis, get_redis
 from app.core.security import hash_password
 from app.main import app
 from app.models import Base, User
 from app.services.market_seed import seed_market
+from app.services.market_view import market_view
 
 if settings.test_database_url is None:
     raise RuntimeError("Set TEST_DATABASE_URL in .env before running the tests.")
+
+# Redis database 3 for the tests (1 is the dev server's), set BEFORE anything
+# creates a Redis client (app/core/redis_client.py reads the URL on first use).
+TEST_REDIS_URL = "redis://localhost:6379/3"
+settings.redis_url = TEST_REDIS_URL
+settings.catalogue_cache_seconds = 0
 
 test_engine = create_db_engine(settings.test_database_url)
 TestSessionLocal = async_sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
@@ -91,12 +106,36 @@ def frozen_clock(monkeypatch) -> FrozenClock:
 
 @pytest.fixture(autouse=True)
 async def clean_tables():
-    """After every test: remove all rows."""
+    """
+    Around every test: remove all rows, empty the test Redis, forget the market
+    view. Redis is emptied BEFORE the test too: a test that failed while
+    ingesters were running may have left them writing after its cleanup.
+    """
+    market_view.forget()
+    await get_redis().flushdb()
     yield
     async with test_engine.begin() as connection:
         await connection.execute(
             text("TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest RESTART IDENTITY CASCADE")
         )
+    await get_redis().flushdb()
+    await close_redis()  # each test's event loop gets its own connections
+    market_view.forget()
+
+
+@pytest.fixture
+async def redis():
+    """The test Redis (database 3), the same client the app uses."""
+    return get_redis()
+
+
+@pytest.fixture
+async def redis_down(monkeypatch):
+    """Redis unreachable (a closed port) for the rest of the test."""
+    await close_redis()
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:1/3")
+    yield
+    await close_redis()  # the next get_redis() connects to the real test database again
 
 
 async def override_get_db():
@@ -216,3 +255,35 @@ async def db():
     """A session on the test database, for tests that look at rows directly."""
     async with TestSessionLocal() as session:
         yield session
+
+
+@pytest.fixture
+async def make_lock():
+    """
+    Ingester leader locks on the TEST database (advisory locks are per
+    database: these never compete with a dev ingester). All closed at the end.
+
+        first = make_lock()
+        await first.acquire()
+    """
+    from app.ingester.leader import LeaderLock
+
+    locks = []
+
+    def factory(wait_seconds: float = 0.2) -> LeaderLock:
+        lock = LeaderLock(settings.test_database_url, wait_seconds=wait_seconds)
+        locks.append(lock)
+        return lock
+
+    yield factory
+    for lock in locks:
+        await lock.close()
+
+
+async def kill_backend_of(lock) -> None:
+    """What a crash looks like to PostgreSQL: the lock's backend ends (pg_terminate_backend)."""
+    from sqlalchemy import text as sql
+
+    pid = await lock.scalar(sql("SELECT pg_backend_pid()"))
+    async with test_engine.begin() as connection:
+        await connection.execute(sql("SELECT pg_terminate_backend(:pid)"), {"pid": pid})

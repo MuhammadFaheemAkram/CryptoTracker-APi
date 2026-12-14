@@ -8,10 +8,11 @@ from tests.conftest import API
 
 async def test_health_and_ready(client):
     health = await client.get("/health")
-    assert health.json() == {"status": "ok", "database": "ok"}
+    assert health.json() == {"status": "ok", "database": "ok", "redis": "ok"}
     ready = await client.get("/ready")
     assert ready.status_code == 200
-    assert ready.json() == {"status": "ready", "postgres": "ok"}
+    # No ingester has written yet: the market is "unknown", and that's not a 503.
+    assert ready.json() == {"status": "ready", "postgres": "ok", "redis": "ok", "market": "unknown"}
 
 
 async def test_every_error_has_the_one_shape_and_a_request_id(client):

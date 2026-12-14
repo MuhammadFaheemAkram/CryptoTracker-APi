@@ -186,6 +186,8 @@ async def seed_market(db: AsyncSession, coins: list[SeedCoin] | None = None) -> 
                 "change_24h_pct": coin.change_24h_pct,
                 "source": SEED_SOURCE,
                 "quoted_at": quoted_at,
+                "received_at": quoted_at,
+                "seq": 0,  # before any market batch
             }
         )
 

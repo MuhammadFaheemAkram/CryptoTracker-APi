@@ -61,7 +61,7 @@ class CamelModel(BaseModel):
     )
 
 
-def _as_utc_z(value: datetime) -> str:
+def utc_z_text(value: datetime) -> str:
     """2026-12-13 09:30:00.123+00:00 -> "2026-12-13T09:30:00.123Z" (milliseconds, UTC, "Z")."""
     if value.tzinfo is None:
         raise ValueError("Naive datetime reached the API: every instant must be timezone-aware")
@@ -69,7 +69,7 @@ def _as_utc_z(value: datetime) -> str:
     return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
 
 
-UtcDateTime = Annotated[datetime, PlainSerializer(_as_utc_z, return_type=str)]
+UtcDateTime = Annotated[datetime, PlainSerializer(utc_z_text, return_type=str)]
 
 
 # ------------------------------------------------------------------ money

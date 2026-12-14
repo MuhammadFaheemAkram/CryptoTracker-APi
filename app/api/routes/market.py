@@ -3,10 +3,11 @@ The public market (under /v1, NO login):
 
     GET /v1/market/coins        every listed coin + its latest price, by rank
     GET /v1/market/coins/{id}   one coin
+    GET /v1/market/quotes       the live snapshot: prices only, with its seq (Phase 2)
 
-Both answer with:
-    ETag: "mk-<hash of the body>"          a 304 when If-None-Match matches
-    Cache-Control: public, max-age=5       anyone (a CDN, nginx) may keep it 5 s
+All three answer with:
+    ETag: "<mk|mq>-<hash of the body>"      a 304 when If-None-Match matches
+    Cache-Control: public, max-age=N       anyone (a CDN, nginx) may keep it N s
 
 PUBLIC vs PRIVATE CACHING
 Everything under /v1/me is `private, no-store` (one person's data). The
@@ -15,9 +16,16 @@ shared cache in front of the API may answer thousands of phones from one
 copy. That is the single biggest lever for a read-heavy public endpoint, and
 Phase 8 measures it.
 
-WHY NOT LONGER THAN 5 s? From Phase 2 these prices move every second. The
-list is what a phone shows BEFORE its live stream (Phase 4) connects, so it
-should be close to live. (settings.market_cache_seconds)
+WHY SO SHORT? From Phase 2 these prices move every second. The coin list is
+what a phone shows BEFORE its live stream (Phase 4) connects: 5 s
+(settings.market_cache_seconds). The quotes snapshot IS the live market:
+1 s (settings.market_quotes_cache_seconds).
+
+THE BYTES ARE READY-MADE: the list and the quotes are built (and gzipped)
+once per market batch by MarketView (app/services/market_view.py) and sent
+as they are, so a 200 and a 304 cost the same: one Redis GET. A phone that
+sends Accept-Encoding: gzip (OkHttp and URLSession do, by themselves) gets
+the gzip bytes and the ETag "mk-…-gzip".
 
 Android: OkHttp's Cache and iOS's URLCache honour both headers by themselves.
 """
@@ -30,8 +38,9 @@ from fastapi.responses import JSONResponse, Response
 from app.api.deps import MarketServiceDep
 from app.api.openapi_errors import errors
 from app.core.config import settings
-from app.core.http_cache import content_etag, if_none_match_matches, not_modified
-from app.schemas import MarketCoinResponse, MarketCoinsResponse
+from app.core.http_cache import accepts_gzip, content_etag, if_none_match_matches, not_modified
+from app.schemas import MarketCoinResponse, MarketCoinsResponse, MarketQuotesResponse
+from app.services.market_view import Document
 
 router = APIRouter(prefix="/market", tags=["Market"])
 
@@ -40,38 +49,64 @@ ETAG_PREFIX = "mk"
 CoinId = Annotated[str, Path(min_length=1, max_length=64, description="A coin id, e.g. `bitcoin`.", examples=["bitcoin"])]
 
 
+def cache_headers(etag: str, max_age: int) -> dict[str, str]:
+    return {"ETag": etag, "Cache-Control": f"public, max-age={max_age}"}
+
+
+def ready_made(request: Request, document: Document, max_age: int) -> Response:
+    """
+    Prepared bytes, gzipped when the phone takes gzip (and it's smaller), or a
+    304 when the phone already has either representation. Every answer says
+    `Vary: Accept-Encoding`, so a shared cache keeps the two apart.
+    """
+    use_gzip = accepts_gzip(request) and len(document.gzip_body) < len(document.body)
+    etag = document.gzip_etag if use_gzip else document.etag
+    headers = cache_headers(etag, max_age)
+    headers["Vary"] = "Accept-Encoding"
+    if if_none_match_matches(request, document.etag, document.gzip_etag):
+        return not_modified(headers)
+    if use_gzip:
+        headers["Content-Encoding"] = "gzip"
+        return Response(content=document.gzip_body, media_type="application/json", headers=headers)
+    return Response(content=document.body, media_type="application/json", headers=headers)
+
+
 def cacheable_json(request: Request, body: dict) -> Response:
-    """
-    The body as JSON with a content ETag, or a 304 when the phone already has it.
-    Both carry the same Cache-Control (a 304 refreshes the cached copy's age).
-    """
+    """A small body built per request, with a content ETag, or a 304."""
     etag = content_etag(ETAG_PREFIX, body)
-    headers = {
-        "ETag": etag,
-        "Cache-Control": f"public, max-age={settings.market_cache_seconds}",
-    }
+    headers = cache_headers(etag, settings.market_cache_seconds)
     if if_none_match_matches(request, etag):
         return not_modified(headers)
     return JSONResponse(content=body, headers=headers)
 
 
-@router.get("/coins", response_model=MarketCoinsResponse, responses={304: {"description": "Your copy is current (If-None-Match)."}})
+NOT_MODIFIED = {304: {"description": "Your copy is current (If-None-Match)."}}
+
+
+@router.get("/coins", response_model=MarketCoinsResponse, responses=NOT_MODIFIED)
 async def list_coins(request: Request, service: MarketServiceDep):
     """
     Every listed coin, ordered by market-cap rank, each with its latest price
     (`quote`, null if it has none yet). Money is **text** (`"67240.5"`), percentages
     and sparkline points are numbers. See docs/API_CONTRACT.md.
     """
-    market = await service.list_coins()
-    return cacheable_json(request, market.model_dump(mode="json", by_alias=True))
+    document = await service.coins()
+    return ready_made(request, document, settings.market_cache_seconds)
 
 
-@router.get(
-    "/coins/{coin_id}",
-    response_model=MarketCoinResponse,
-    responses={304: {"description": "Your copy is current (If-None-Match)."}, **errors(404)},
-)
+@router.get("/quotes", response_model=MarketQuotesResponse, responses=NOT_MODIFIED)
+async def market_quotes(request: Request, service: MarketServiceDep):
+    """
+    The live market, prices only: every listed coin's latest quote, by rank, and
+    `seq`, the number of the latest market batch included. Cheaper than the coin
+    list when a phone already has the catalogue.
+    """
+    document = await service.quotes()
+    return ready_made(request, document, settings.market_quotes_cache_seconds)
+
+
+@router.get("/coins/{coin_id}", response_model=MarketCoinResponse, responses={**NOT_MODIFIED, **errors(404)})
 async def get_coin(coin_id: CoinId, request: Request, service: MarketServiceDep):
     """One coin by id, listed or not (a coin you hold must still have a name). **404** `NOT_FOUND`."""
-    market_coin = await service.get_coin(coin_id)
-    return cacheable_json(request, market_coin.model_dump(mode="json", by_alias=True))
+    body = await service.coin(coin_id)
+    return cacheable_json(request, body)

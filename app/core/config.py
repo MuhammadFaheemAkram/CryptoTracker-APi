@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.1.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.2.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -73,6 +73,44 @@ class Settings(BaseSettings):
     # second, and a phone that opens the app must not see a minute-old price
     # before the live stream (Phase 4) takes over.
     market_cache_seconds: int = Field(default=5, ge=0, le=300)
+    # GET /v1/market/quotes is the live snapshot itself: a shorter max-age.
+    market_quotes_cache_seconds: int = Field(default=1, ge=0, le=60)
+    # How long an API process keeps the catalogue (names, ranks, supply) in
+    # memory before reading it again. It changes every few minutes at most
+    # (Phase 3's refresher), while prices come from Redis on every request.
+    # The tests set 0 (read every time) unless they test the cache itself.
+    catalogue_cache_seconds: float = Field(default=10, ge=0, le=300)
+
+    # --- Redis (Phase 2) ----------------------------------------------------
+    # Database 1 for the dev server (the tests use 3). Holds the live market
+    # snapshot and its pub/sub channel. NOT the truth: PostgreSQL is (the
+    # ingester writes quotes_latest every few seconds), so the API falls back
+    # to it when Redis is down.
+    redis_url: str = "redis://localhost:6379/1"
+
+    # --- The ingester (Phase 2): python -m app.ingester -----------------------
+    # Which MarketFeed the leader runs. Phase 2 has one: "simulated" (the
+    # apps' random walk). Phase 3 adds "coinbase".
+    market_feed: str = "simulated"
+    # The simulated market moves every coin once per step (the apps' tick).
+    # 1000 = the apps' "standard" speed; the measurements use 5-10.
+    sim_step_ms: int = Field(default=1000, ge=5, le=60_000)
+    # A fixed seed makes the walk reproducible (tests, demos). None = random.
+    sim_seed: int | None = None
+    # How often the leader sends what moved (to Redis and the pub/sub
+    # channel). Ticks in between are CONFLATED: only each coin's latest price
+    # is sent, like a StateFlow that a slow collector reads.
+    publish_interval_ms: int = Field(default=250, ge=10, le=10_000)
+    # How often the leader writes the moved prices to quotes_latest.
+    persist_interval_seconds: float = Field(default=5, ge=0.1, le=300)
+    # A standby waits (blocked inside PostgreSQL) at most this long before
+    # checking its own connection and waiting again. Takeover itself is
+    # immediate: PostgreSQL wakes the waiter the moment the lock is free.
+    lock_wait_seconds: float = Field(default=5, ge=0.1, le=60)
+    # How often the leader proves its lock connection is still alive.
+    lock_check_seconds: float = Field(default=1, ge=0.1, le=60)
+    # /ready says "live" while the last heartbeat is at most this old.
+    market_live_seconds: float = Field(default=5, ge=1, le=300)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

@@ -1,7 +1,7 @@
 """
 HTTP CONDITIONAL REQUESTS: ETag + If-None-Match -> 304.
-(The read half of FlagKit's http_cache.py; If-Match for writes arrives with
-Phase 6's watchlist and portfolio, if they need it.)
+(The read half of FlagKit's http_cache.py, gzip negotiation included since
+Phase 2; If-Match for writes arrives with Phase 6, if it needs it.)
 
     first load     GET /v1/market/coins
                    200 + the list, ETag: "mk-3f9a1c0e5b7d2a4e"
@@ -52,10 +52,12 @@ def _opaque(tag: str) -> str:
     return tag
 
 
-def if_none_match_matches(request: Request, etag: str) -> bool:
+def if_none_match_matches(request: Request, *etags: str) -> bool:
     """
     True when the client already has this version. The header may list
-    several tags ("a", "b") or be "*" (= "any version you have").
+    several tags ("a", "b") or be "*" (= "any version you have"). Several
+    current tags may be given: the plain and the gzip representation of the
+    same content are both "your copy is current" (Phase 2).
     """
     header = request.headers.get("if-none-match")
     if header is None:
@@ -63,8 +65,35 @@ def if_none_match_matches(request: Request, etag: str) -> bool:
     if header.strip() == "*":
         return True
     for candidate in header.split(","):
-        if _opaque(candidate) == etag:
+        if _opaque(candidate) in etags:
             return True
+    return False
+
+
+def accepts_gzip(request: Request) -> bool:
+    """
+    Does the client take a gzip body? (From FlagKit.) Accept-Encoding:
+    "gzip, deflate, br", or "gzip;q=0" (= explicitly NOT gzip), or "*".
+    OkHttp and URLSession both send "Accept-Encoding: gzip" on their own and
+    unzip the body transparently, so the apps get this for free.
+    """
+    header = request.headers.get("accept-encoding")
+    if not header:
+        return False
+    for item in header.split(","):
+        parts = item.strip().split(";")
+        coding = parts[0].strip().lower()
+        if coding not in ("gzip", "x-gzip", "*"):
+            continue
+        quality = 1.0
+        for parameter in parts[1:]:
+            name, _, value = parameter.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = 0.0
+        return quality > 0
     return False
 
 

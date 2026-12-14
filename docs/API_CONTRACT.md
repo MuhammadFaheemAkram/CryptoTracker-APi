@@ -2,7 +2,7 @@
 
 What the Android and iOS apps can rely on. Fields may be **added** at any time; existing ones are never renamed, retyped or removed within `/v1`. Example bodies live in [`tests/fixtures/contract/`](../tests/fixtures/contract/), and `tests/test_contract.py` keeps them identical to what the server really sends.
 
-Version: **v1, Phase 1** (2026-12-13).
+Version: **v1, Phase 2** (2026-12-14). Phase 2 added `GET /v1/market/quotes` and live prices (`source: simulated`); nothing existing changed.
 
 ---
 
@@ -79,12 +79,36 @@ Every listed coin, by market-cap rank (coins without a rank last; ties by id). F
 | `quote` | object or null | null = no price yet. |
 | `quote.price` | money text | Always above 0. |
 | `quote.change24hPct` | number | Percent: `2.41` = +2.41 %. |
-| `quote.source` | text | `seed` now; later `simulated`, `coinbase`, `coingecko`. Treat unknown values as "some source". |
-| `quote.updatedAt` | time | When the price was true, not when it was sent. |
+| `quote.source` | text | `simulated` (the server's market, from Phase 2), `seed` (a coin that hasn't moved since the database was seeded); later `coinbase`, `coingecko`. Treat unknown values as "some source". |
+| `quote.updatedAt` | time | When the price was true, not when it was sent. A price that is minutes old means the market is paused (no ingester), not that the coin is flat. |
 
 Headers:
 - `ETag: "mk-…"`: send it back as `If-None-Match` to get `304 Not Modified` with no body.
 - `Cache-Control: public, max-age=5`: OkHttp's and URLSession's caches may reuse it for 5 s.
+
+Prices move up to 4 times a second (Phase 2). The list is meant for opening a screen; for prices alone, use `/v1/market/quotes` (and from Phase 4, the live stream).
+
+### `GET /v1/market/quotes` (Phase 2)
+
+The live market, prices only: every listed coin's latest quote, in rank order. Fixture: [`market_quotes_v1.json`](../tests/fixtures/contract/market_quotes_v1.json).
+
+```json
+{
+  "currency": "USD",
+  "seq": 1042,
+  "quotes": [
+    {"coinId": "bitcoin", "price": "67301.42", "change24hPct": 2.5, "source": "simulated", "updatedAt": "2026-12-13T12:00:31.250Z"},
+    {"coinId": "ethereum", "price": "3512.18", "change24hPct": -1.24, "source": "seed", "updatedAt": "2026-12-13T12:00:30.000Z"}
+  ]
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `seq` | int | The number of the latest market batch included. Only ever goes up (also across server restarts). Phase 4's stream sends batches with the same numbers: a batch with a higher `seq` is news, a lower one is already in this snapshot. |
+| `quotes[]` | objects | Each quote's fields as in the coin list, plus `coinId`. A coin with no price yet is simply absent. |
+
+Headers: `ETag: "mq-…"` (304 with `If-None-Match`) and `Cache-Control: public, max-age=1`.
 
 ### `GET /v1/market/coins/{id}`
 
@@ -112,5 +136,5 @@ Token fields are snake_case (the OAuth2 standard names them). Access tokens last
 ## For the app phases (7A)
 
 - Decode money with an exact type: `BigDecimal(text)` / `Decimal(string: text)`. Android's domain keeps `Double` for drawing; convert there, not in the DTO.
-- Test the DTOs against all four fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
+- Test the DTOs against all five fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
 - The apps' existing seed DTOs are snake_case and flat (`current_price`); the server's are camelCase with a nested `quote`. New DTOs, same mappers' job: `toCoin()` and `toQuote()`.

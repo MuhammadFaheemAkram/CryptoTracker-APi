@@ -22,6 +22,16 @@
 
   109 tests (incl. Hypothesis over every storable amount); mutation check 15/16 (the survivor is equivalent). See [PHASE_1_SUMMARY.md](PHASE_1_SUMMARY.md).
   - **Changed in Phase 1:** auth and account routes are `/v1/auth/…` and `/v1/me` (the sketch below had no prefix); the coin column is `is_listed` (delisted coins stay findable by id); the quote is nested in each coin.
+- Phase 1 **committed** (`7fc0fa9`, 2026-12-14).
+- **Phase 2 built** (2026-12-14), waiting for review:
+  - `python -m app.ingester`: leader by advisory lock (the standby blocks in PostgreSQL), terms from `ingester_term_seq` as fencing tokens, a `pg_locks` watchdog;
+  - `SimulatedFeed` (Android's walk);
+  - batches every 250 ms through one Lua script (snapshot + seq + heartbeat + publish), saves every 5 s that never go backwards;
+  - the API reads Redis first and PostgreSQL as the fallback, with documents built (and gzipped) once per batch;
+  - `GET /v1/market/quotes`; Redis and market status in `/ready`.
+
+  174 tests, mutation check 29/29. Measured: 1,000 ticks/s = 4.7 % of a core; takeover after `kill -9` = 57 ms of silence (normal 50 ms), seq consecutive and prices continuous. Found: iOS's 0.0001 price floor (SHIB +315 % on its first tick), and a graceful-stop crash (fixed). See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
+  - **Changed in Phase 2:** `quotes_latest` has `quoted_at` (the sketch's `exchange_time`), `received_at` and `seq`. The seq numbers market BATCHES, not single ticks. Gzip arrived here (Phase 1 had left it for the prepared snapshot).
 
 ---
 

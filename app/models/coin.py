@@ -26,7 +26,7 @@ marked `is_listed = false` and leaves the market list.
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, Double, DateTime, ForeignKey, Integer, String, text
+from sqlalchemy import BigInteger, CheckConstraint, Double, DateTime, ForeignKey, Integer, Sequence, String, func, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -83,7 +83,19 @@ class LatestQuote(Base):
 
     Phase 1 fills it from the seed (source "seed"). From Phase 2 the ingester
     keeps the live value in memory and Redis and writes this row every few
-    seconds, so a restart starts from a recent price instead of nothing.
+    seconds (app/ingester/quote_store.py), so:
+      - a new leader starts from a recent price, not the seed;
+      - the API still has prices when Redis is down.
+
+    Two times, on purpose:
+      quoted_at     when the price was TRUE (the exchange's time from Phase 3;
+                    the simulated market's clock now). Shown as updatedAt.
+      received_at   when WE got it. received_at - quoted_at = the feed's lag,
+                    which Phase 8 measures.
+
+    seq: the market's batch number when this row was written. A new leader
+    continues numbering from max(seq) at least, so phones never see the
+    sequence go backwards (app/market/snapshot.py).
     """
 
     __tablename__ = "quotes_latest"
@@ -97,6 +109,18 @@ class LatestQuote(Base):
     source: Mapped[str] = mapped_column(String(20))
     # When this price was TRUE (not when the row was written).
     quoted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    seq: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
 
     def __repr__(self) -> str:
         return f"<LatestQuote {self.coin_id} {self.price}>"
+
+
+# THE INGESTER'S TERM NUMBER (Phase 2): every process that becomes the leader
+# takes the next value (app/ingester/leader.py) and writes with it. Redis
+# refuses writes that carry a LOWER term than one it has already seen: a
+# "fencing token", so a leader that was replaced while it was frozen can't
+# overwrite its successor's prices when it wakes up (app/market/snapshot.py).
+# A database sequence, because it never goes backwards, even when Redis is
+# emptied or both ingesters restart.
+INGESTER_TERM_SEQUENCE = Sequence("ingester_term_seq", metadata=Base.metadata)

@@ -6,6 +6,8 @@ into their own tests in 7A and decode:
 
     market_coins_v1.json       exactly what GET /v1/market/coins sends today
     market_coin_v1.json        exactly what GET /v1/market/coins/bitcoin sends
+    market_quotes_v1.json      GET /v1/market/quotes (Phase 2): two coins live
+                               from the ingester's snapshot, the rest saved
     error_not_found_v1.json    the one error shape (requestId fixed for the file)
     market_coins_future.json   hand-written: a LATER server, with fields the
                                apps don't know yet and every nullable field
@@ -21,10 +23,14 @@ diff shows the apps' developers exactly what moved):
 
 import json
 import os
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
-from app.schemas import MarketCoinsResponse
-from tests.conftest import API
+from app.market.snapshot import write_batch
+from app.market.state import LiveQuote
+from app.schemas import MarketCoinsResponse, MarketQuotesResponse
+from tests.conftest import API, FROZEN_NOW
 
 CONTRACT_DIR = Path(__file__).resolve().parent / "fixtures" / "contract"
 UPDATING = os.environ.get("UPDATE_CONTRACT") == "1"
@@ -51,6 +57,18 @@ async def test_the_coin_list_is_exactly_the_v1_fixture(client, market):
 async def test_one_coin_is_exactly_the_v1_fixture(client, market):
     response = await client.get(f"{API}/market/coins/bitcoin")
     check_against_fixture("market_coin_v1.json", response.json())
+
+
+async def test_the_quotes_snapshot_is_exactly_the_v1_fixture(client, market, redis):
+    later = FROZEN_NOW + timedelta(milliseconds=1250)
+    moved = [
+        LiveQuote("bitcoin", Decimal("67301.42"), 2.5, "simulated", later, later),
+        LiveQuote("shiba-inu", Decimal("0.00002404562"), -0.23, "simulated", later, later),
+    ]
+    await write_batch(redis, term=1, seq_floor=1042, now=later, quotes=moved)
+    response = await client.get(f"{API}/market/quotes")
+    check_against_fixture("market_quotes_v1.json", response.json())
+    MarketQuotesResponse.model_validate(response.json())  # and it matches the documented schema
 
 
 async def test_the_error_shape_is_the_v1_fixture(client, market):

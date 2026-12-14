@@ -14,7 +14,8 @@ ONE PROCESS, ONE EVENT LOOP (as in every async project so far): every
 THIS IS THE `api` PROCESS. From Phase 2 there are three kinds of process
 (docs/ROADMAP.md): `api` (this one, many copies), `ingester` (exactly one
 active: it owns the live market) and `worker` (background jobs). The api
-never talks to an exchange itself.
+never talks to an exchange itself: it reads the leader's snapshot from Redis
+(app/services/market_view.py).
 """
 
 import logging
@@ -30,6 +31,7 @@ from app.core.database import engine
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import RequestContextMiddleware
+from app.core.redis_client import close_redis
 
 # Configure logging FIRST, so everything below can log.
 setup_logging(settings.log_level, settings.log_json)
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     """Startup before `yield`, shutdown after it."""
     yield  # the app serves requests while we're paused here
+    await close_redis()
     await engine.dispose()
 
 

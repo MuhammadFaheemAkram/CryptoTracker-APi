@@ -44,3 +44,43 @@ The example bodies the apps will test against are the server's real output, and 
 
 ### Seeding without taking ownership
 `INSERT … ON CONFLICT DO NOTHING`: the seed creates what's missing and touches nothing else. Once the ingester (Phase 2) and the catalogue refresher (Phase 3) own the rows, re-running the seed must never put a December price back.
+
+---
+
+## Phase 2: The Market Engine (Ingester) with a Simulated Market
+
+### One writer, on purpose
+The apps had one `PriceTicker` singleton, and that was right: two random walks would show two prices for the same coin, alternating. On a server, "a singleton" has to hold across PROCESSES and machines. So the market is written by one ingester, and a second one waits. The API processes never write it; they only read.
+
+### A lock that belongs to a connection
+`pg_advisory_lock(K)` is held by a database session. When the leader dies in any way (crash, `kill -9`, lost network), its session ends and PostgreSQL releases the lock by itself. There's no expiry to tune and no "is it dead or just slow?" guess. Compare a Redis lock with a TTL: too short and a slow leader loses it while still working, too long and the market waits after a crash.
+
+### Wait inside the database, not in a loop
+The standby calls the *blocking* `pg_advisory_lock` and PostgreSQL wakes it the moment the lock is free: 3.5 ms after the holder's backend died. Polling every second would cost up to a second of silent market. The `lock_timeout` slices are only there so the standby notices if its own connection broke.
+
+### Fencing: the storage says no
+A leader can be frozen (a GC pause, a laptop lid) long enough for the standby to take over, then wake up believing it still leads. Every leader therefore gets a TERM from a database sequence, sends it with each write, and Redis refuses a term lower than one it has seen. The check lives in the storage because the zombie is exactly the process that can't be trusted to check itself. (Kleppmann, *Designing Data-Intensive Applications*, ch. 8.)
+
+### Atomic in Redis: a Lua script
+"Update the hash, bump the seq, publish the batch" from Python is three round trips, and a reader can land between them. A Lua script runs atomically: no other command runs in the middle. One script writes, another reads the seq and the hash together. A test races a reader against 200 writes and never sees a mixed snapshot; replacing the read script with `GET` + `HGETALL` makes it fail.
+
+### A sequence number that never goes back
+Phase 4's phones will compare batch numbers, so the number must only grow, across leaders and across Redis losing its data. Redis INCRs it (simple, with one writer), and the leader passes a floor (its last seq + 1). After a `FLUSHDB`, INCR says 1 and the floor says 1,043; the floor wins.
+
+### Conflation again, at a new layer
+Ticks only MARK a coin; every 250 ms the batch sends each marked coin's latest price once. That's `StateFlow` for a slow collector, applied to Redis and every phone: at most 4 messages a second, however fast the market ticks. The marks are kept separately for Redis (250 ms) and PostgreSQL (5 s), and a failed write puts its marks back.
+
+### Never cancel I/O halfway
+Stopping a leader by cancelling all of its tasks looked fine until a stop landed in the middle of an `INSERT`. The statement is interrupted, the connection's state is unknown, and SQLAlchemy refuses to use it (`PendingRollbackError`), so the final save failed. Cancel what only touches memory; let I/O loops finish their current step and then exit.
+
+### Degrade, don't fail
+- Redis down: the leader keeps the market in memory and in PostgreSQL; the API serves PostgreSQL's prices. Every quote says when it was true.
+- No leader: the last prices are still served, and `/ready` says `stale` but stays 200.
+
+Taking every API instance out of the load balancer because prices paused would turn a degraded market into an outage.
+
+### Build once per change, again
+FlagKit built a flags snapshot once per revision. Here the list is built once per (catalogue version, seq), so a 200 and a 304 both cost one Redis `GET`: 0.46 ms instead of Phase 1's 2.39 ms. The seq is the version number that makes this cheap to check.
+
+### Measure takeovers with markers, not clocks
+Two attempts to spot the new leader's first batch by timing were wrong. A graceful leader unlocks before its process exits, so the two overlap, and in a fast market every batch carries every coin. The new leader logs "starting after seq S", so its first batch is exactly S + 1. When a measurement says something surprising, check the measurement first.

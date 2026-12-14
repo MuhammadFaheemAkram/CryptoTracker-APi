@@ -67,3 +67,23 @@ class MarketCoinResponse(CamelModel):
 
     currency: str
     coin: CoinResponse
+
+
+class CoinQuoteResponse(QuoteResponse):
+    """A quote that says which coin it belongs to (in the flat quotes list)."""
+
+    coin_id: str
+
+
+class MarketQuotesResponse(CamelModel):
+    """
+    GET /v1/market/quotes: the live snapshot, prices only (Phase 2).
+
+    `seq` is the number of the market batch this snapshot includes. From
+    Phase 4 a phone compares it with the stream's batches: a batch with a
+    higher seq is news, a lower one is already in here.
+    """
+
+    currency: str
+    seq: int = Field(description="The market batch this snapshot is up to date with. Only ever goes up.")
+    quotes: list[CoinQuoteResponse]
