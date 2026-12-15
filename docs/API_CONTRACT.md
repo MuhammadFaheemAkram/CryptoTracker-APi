@@ -92,7 +92,7 @@ Headers:
 - `ETag: "mk-…"`: send it back as `If-None-Match` to get `304 Not Modified` with no body.
 - `Cache-Control: public, max-age=5`: OkHttp's and URLSession's caches may reuse it for 5 s.
 
-Prices move up to 4 times a second (Phase 2). The list is meant for opening a screen; for prices alone, use `/v1/market/quotes` (and from Phase 4, the live stream).
+Prices move up to 4 times a second (Phase 2). The list is meant for opening a screen; for prices alone, use `/v1/market/quotes` or, for live prices, the stream below.
 
 ### `GET /v1/market/quotes` (Phase 2)
 
@@ -120,6 +120,12 @@ Headers: `ETag: "mq-…"` (304 with `If-None-Match`) and `Cache-Control: public,
 
 One coin, **listed or not** (a coin you hold must still have a name after it's delisted). Same coin shape, wrapped: `{"currency": "USD", "coin": {…}}`. Fixture: [`market_coin_v1.json`](../tests/fixtures/contract/market_coin_v1.json). Unknown id → `404 NOT_FOUND`; an id longer than 64 characters → `422`.
 
+### `GET /v1/ws`: the live stream (Phase 4, WebSocket)
+
+Live prices for the coins on screen, at the phone's pace (1 s / 2 s / 5 s), with a snapshot on every subscribe and `stale` pushed. No login. Everything is in [docs/STREAM_PROTOCOL.md](STREAM_PROTOCOL.md): messages, errors, close codes and what the phone does after each, limits, reconnecting. Fixtures, one per message type: [`stream_hello_v1.json`](../tests/fixtures/contract/stream_hello_v1.json), [`stream_snapshot_v1.json`](../tests/fixtures/contract/stream_snapshot_v1.json), [`stream_quotes_v1.json`](../tests/fixtures/contract/stream_quotes_v1.json), [`stream_heartbeat_v1.json`](../tests/fixtures/contract/stream_heartbeat_v1.json), [`stream_error_v1.json`](../tests/fixtures/contract/stream_error_v1.json), [`stream_pong_v1.json`](../tests/fixtures/contract/stream_pong_v1.json), [`stream_closing_v1.json`](../tests/fixtures/contract/stream_closing_v1.json) (kept equal to a real session by `tests/test_stream_live.py`).
+
+A quote in the stream has exactly the fields of a quote in `GET /v1/market/quotes`, and `seq` is the same numbering.
+
 ---
 
 ## Accounts
@@ -145,4 +151,5 @@ Token fields are snake_case (the OAuth2 standard names them). Access tokens last
 - Test the DTOs against all five fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
 - The apps' existing seed DTOs are snake_case and flat (`current_price`); the server's are camelCase with a nested `quote`. New DTOs, same mappers' job: `toCoin()` and `toQuote()`.
 - `stale` (Phase 3): decode it with a default of `false`, so older fixtures still decode, and show a stale price as old rather than live.
+- The stream (Phase 4): decode its seven message types from the `stream_*_v1.json` fixtures; ignore unknown `type`s and fields. Snapshot replaces, quotes apply. Paused = `unsubscribe`.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

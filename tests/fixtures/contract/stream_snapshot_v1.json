@@ -1,0 +1,22 @@
+{
+  "type": "snapshot",
+  "seq": 1,
+  "quotes": [
+    {
+      "coinId": "bitcoin",
+      "price": "100",
+      "change24hPct": 1.25,
+      "source": "coinbase",
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
+    },
+    {
+      "coinId": "ethereum",
+      "price": "100",
+      "change24hPct": 1.25,
+      "source": "coinbase",
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
+    }
+  ]
+}

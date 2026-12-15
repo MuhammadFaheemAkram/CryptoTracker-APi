@@ -1,0 +1,14 @@
+{
+  "type": "quotes",
+  "seq": 2,
+  "quotes": [
+    {
+      "coinId": "bitcoin",
+      "price": "67301.42",
+      "change24hPct": 1.25,
+      "source": "coinbase",
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
+    }
+  ]
+}

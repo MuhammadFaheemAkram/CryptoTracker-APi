@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.3.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.4.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -164,6 +164,34 @@ class Settings(BaseSettings):
     # ~60 s old and we ask every 60 s, so its quotes get 180 s.
     quote_stale_seconds: float = Field(default=60, ge=1, le=86_400)
     polled_quote_stale_seconds: float = Field(default=180, ge=1, le=86_400)
+
+    # --- The live stream to the apps: GET /v1/ws (Phase 4, docs/STREAM_PROTOCOL.md) ---
+    # The paces a phone may ask for: the apps' tick setting (1 s / 2 s / 5 s;
+    # "Paused" is an unsubscribe, not a pace).
+    stream_throttle_options_ms: list[int] = [1000, 2000, 5000]
+    # Nothing sent for this long: a small heartbeat, so the phone knows the
+    # connection is alive even when its coins don't move.
+    stream_heartbeat_seconds: float = Field(default=15, gt=0, le=300)
+    # A send that can't finish in this time (the phone stopped reading and
+    # every buffer on the way is full): the phone is closed as a slow consumer.
+    stream_send_timeout_seconds: float = Field(default=10, gt=0, le=120)
+    # A connection lives at most this long (spread by -10 %..0), then is asked
+    # to reconnect: keeps load balanced across API processes after a deploy.
+    stream_max_seconds: float = Field(default=3600, gt=0)
+    # The random reconnect delay sent with "closing" (drain, server full).
+    stream_reconnect_min_ms: int = Field(default=1000, ge=0)
+    stream_reconnect_max_ms: int = Field(default=10_000, ge=0)
+    # On SIGTERM: how long to wait for every phone's "closing" to go out
+    # before uvicorn's own shutdown starts (it would cut them itself).
+    stream_drain_seconds: float = Field(default=5, ge=0, le=60)
+    # Limits: sockets per process and per client IP (a carrier's NAT puts many
+    # phones behind one IP, so not too low), and what a phone may send.
+    stream_max_connections: int = Field(default=10_000, ge=1)
+    stream_max_connections_per_ip: int = Field(default=50, ge=1)
+    stream_max_message_bytes: int = Field(default=4096, ge=64)
+    stream_messages_burst: int = Field(default=20, ge=1)
+    stream_messages_per_second: float = Field(default=1.0, gt=0)
+    stream_max_coins: int = Field(default=250, ge=1)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

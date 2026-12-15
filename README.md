@@ -1,15 +1,16 @@
 # CryptoTracker API
 
-The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchlist, portfolio and price alerts. Async FastAPI, SQLAlchemy 2 (`AsyncSession` + asyncpg), Alembic, PostgreSQL, Redis, arq, websockets, httpx, pytest + Hypothesis. Real prices from Coinbase's public WebSocket feed and CoinGecko.
+The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchlist, portfolio and price alerts. Async FastAPI, SQLAlchemy 2 (`AsyncSession` + asyncpg), Alembic, PostgreSQL, Redis, arq, websockets, httpx, pytest + Hypothesis. Real prices from Coinbase's public WebSocket feed and CoinGecko, streamed to the phones over our own WebSocket.
 
 - Android app: `~/AndroidStudioProjects/CryptoTracker`
 - iOS app: `~/BitFuse/iOS/CryptoTracker`
-- Plan: [docs/ROADMAP.md](docs/ROADMAP.md) · The contract with the apps: [docs/API_CONTRACT.md](docs/API_CONTRACT.md) · What each phase built: `docs/PHASE_N_SUMMARY.md` · Ideas, phase by phase: [docs/LEARNING_NOTES.md](docs/LEARNING_NOTES.md)
+- Plan: [docs/ROADMAP.md](docs/ROADMAP.md) · The contract with the apps: [docs/API_CONTRACT.md](docs/API_CONTRACT.md) and [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) · What each phase built: `docs/PHASE_N_SUMMARY.md` · Ideas, phase by phase: [docs/LEARNING_NOTES.md](docs/LEARNING_NOTES.md)
 
 **Status:**
 - Phase 1 committed (`7fc0fa9`): foundation, accounts, exact money, the coin catalogue, the public market API.
 - Phase 2 committed (`ea12ff3`): the ingester (one leader by PostgreSQL advisory lock, a hot standby, fencing tokens), the apps' random walk on the server, the live market in Redis, `GET /v1/market/quotes`.
-- **Phase 3 built, waiting for review:** real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
+- Phase 3 committed (`088199b`): real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
+- **Phase 4 built, waiting for review:** the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -106,6 +107,16 @@ Watch the market's batches arrive:
 redis-cli -n 1 subscribe ct:market:batches
 ```
 
+Be a phone on the stream (Phase 4; the protocol is [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md)): connect, then type a subscribe line and watch the quotes come once a second:
+
+```bash
+.venv/bin/python -m websockets ws://127.0.0.1:8016/v1/ws
+```
+
+```text
+{"type": "subscribe", "coins": ["bitcoin", "solana"], "throttleMs": 1000}
+```
+
 ### Tests
 
 ```bash
@@ -144,13 +155,14 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–3)
+## API (Phases 1–4)
 
 | Call | Login | What |
 | --- | --- | --- |
 | `GET /v1/market/coins` | no | every listed coin by rank, each with its latest `quote` (or `null`); ETag / 304; `public, max-age=5` |
 | `GET /v1/market/coins/{id}` | no | one coin, listed or not; 404 `NOT_FOUND` |
 | `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2). Every quote has `source` and `stale` (Phase 3) |
+| `GET /v1/ws` (WebSocket) | no | the live stream (Phase 4): `subscribe {coins, throttleMs}` → `snapshot`, then `quotes` at the phone's pace; [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) |
 | `POST /v1/auth/register` | no | `{name, email, password}` → 201 (`EMAIL_TAKEN`, 10/min per IP) |
 | `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email) |
 | `POST /v1/auth/refresh` | no | `{refresh_token}` → a new pair (rotation, reuse detection) |
@@ -208,6 +220,12 @@ app/
     feeds.py                   which feeds to run (MARKET_FEED): simulated, or Coinbase + CoinGecko
     quote_store.py             the leader's PostgreSQL reads and its never-backwards upsert
     __main__.py                standby -> leader -> standby, signals
+  stream/                      GET /v1/ws, the live stream to the apps (Phase 4)
+    protocol.py                the messages, close codes and parsing rules (pure)
+    hub.py                     one Redis subscription + the market in memory per process; fan-out,
+                               gaps and resyncs, stale pushed, the drain
+    session.py                 one phone: a receiver, a sender (the only writer: pace, heartbeat,
+                               slow consumer, max age), the limits
   worker/                      the `worker` process: python -m app.worker (arq, Phase 3)
     __init__.py                the jobs and their schedule: catalogue every 5 min, sources every 30 min
   models/
@@ -232,6 +250,7 @@ scripts/
   seed_demo_data.py            the 32 coins + demo@cryptotracker.app
   measure_ingester.py          Phase 2: CPU per tick rate, takeover silence
   measure_feed.py              Phase 3: the real market's lag, sources, CPU, CoinGecko calls
+  measure_stream.py            Phase 4: thousands of phones: age at the phone, memory, CPU, storms
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -241,6 +260,9 @@ tests/
   test_coinbase_feed.py        the recording replayed + a fake exchange that drops, goes silent, loses trades
   test_coingecko.py, test_catalogue_refresh.py, test_live_market.py (the engine with both fakes)
   test_live_upstreams.py       the real services, only with LIVE_TESTS=1
+  test_stream_protocol.py, test_stream_hub.py
+  test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
+                               a slow consumer, the drain, the 7 stream contract fixtures
   test_market_seed.py, test_market_api.py, test_contract.py
   test_auth.py, test_errors_and_health.py   (ported)
 docs/
@@ -336,6 +358,17 @@ Measured (dev server, a client on the same Mac, warm):
 - **Feeds rebuilt in place** when coins or sources change: the worker's changes go live within a minute, with no restart and no leadership change.
 - **arq for the worker**, as planned: the same Redis, unique cron runs, room for Phase 5–7's jobs.
 
+**Phase 4: the live stream**
+- **A plain WebSocket with a written protocol**, not Socket.IO or SSE: the phone talks too (which coins, how often), and both apps' HTTP clients speak WebSocket already.
+- **Subscribe replaces, never adds:** the phone sends the coins on its screen; every subscribe returns a full snapshot, so there's no bookkeeping that can drift.
+- **The hub keeps the whole market in memory:** subscribe-then-read once per process, then a phone's subscribe is a synchronous join with no gap, and a reconnect storm costs no Redis reads.
+- **Conflation by a set of changed coins:** memory per phone is bounded by the catalogue, however slow the phone.
+- **One writer per connection:** a snapshot can never be overtaken by an older update.
+- **Slow consumers are evicted** after a 10 s send, with their own close code; nobody else waits.
+- **A Redis blip keeps the phones connected:** the hub repairs itself from the snapshot.
+- **The drain runs before uvicorn's shutdown,** because uvicorn closes WebSockets itself (measured: 1,383 reconnects in one second without this, 245 with it).
+- **Compression stays on:** 9× fewer bytes for phones, for ~40 KB of memory per connection.
+
 ---
 
 ## Exercises
@@ -376,3 +409,16 @@ Measured (dev server, a client on the same Mac, warm):
 28. In `app/market/state.py`, change `JUMP_FLOOR` to `0.001` (0.1 %) and run `tests/test_market_state.py`. Which tests fail? What would a 0.1 % floor do to Bitcoin's price on a busy day, and why does a seed price from yesterday never trip the filter at all?
 29. Look at `matic-network` in `coins` (`rank`, `market_data_at`) and in `/v1/market/coins/matic-network` (`stale`). Would you delist it, and what would the apps show for a user who holds MATIC?
 30. Run `python -m scripts.measure_feed --seconds 60`. Where does the lag between Coinbase's trade and a subscriber come from, and how much of it is our 250 ms batching?
+
+**Phase 4**
+
+31. Connect with `python -m websockets ws://127.0.0.1:8016/v1/ws`, subscribe to `["bitcoin"]` at 1000, then at 5000. Count the `quotes` per minute. How many batches does each message stand for?
+32. Subscribe, then send `{"type": "unsubscribe"}`. What arrives every 15 s, and why does the server send it at all?
+33. In `QuoteHub.subscribe()`, add `await asyncio.sleep(0)` in the middle (make it async). Which test fails, and what could a phone miss?
+34. Stop the ingester for 70 s while a phone is subscribed. What does the phone receive at 60 s, with no new price at all?
+35. While a phone is subscribed, run `redis-cli -n 1 CLIENT KILL TYPE pubsub`. Does the phone notice? Read the API's log.
+36. Remove the `asyncio.timeout(...)` around `send_text` in `StreamSession.send` and run `test_a_slow_consumer_is_closed_and_never_slows_the_others`. What happens to the slow phone's task, and to the healthy one?
+37. In `drain_streams_on_exit`, call `previous(signum, frame)` right after `drain()` (FlagKit's order). Run `python -m scripts.measure_stream --storm term` and compare the busiest second.
+38. Run `measure_stream` with `--deflate on` and `--deflate off`. Is 41 KB per phone worth 15 MB → 1.6 MB an hour? At what number of phones would you change your mind?
+39. Send 25 pings as fast as you can. Which close code do you get, and what should an app do after it?
+40. Why does `quotes` carry the hub's `seq` and not the seq of the batch that last moved one of the phone's coins? What does a phone know after receiving seq S?

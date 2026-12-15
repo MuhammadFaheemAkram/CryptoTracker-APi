@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "code": "unknown_coins",
+  "message": "These coins aren't in the market; the others are subscribed.",
+  "coins": [
+    "dogecoin"
+  ]
+}

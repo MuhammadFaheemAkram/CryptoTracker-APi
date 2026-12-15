@@ -137,3 +137,43 @@ And the measurement itself was wrong at first: start-up batches waiting in a buf
 - **A fake exchange:** a real WebSocket server on 127.0.0.1 that drops the connection, goes silent, loses a trade, or isn't there at all. The client under test is the real one, and so is its timing.
 - **A dead peer in raw TCP:** it accepts the handshake, then never sends or reads another byte. A WebSocket server library always answers a close frame politely, so it can't play a machine that vanished.
 - **One opt-in live test** (`LIVE_TESTS=1`), for the one thing no fake can check: that the real services still speak the format we expect.
+
+---
+
+## Phase 4: The Live Stream to the Apps
+
+### One upstream, thousands of downstreams
+Each API process keeps ONE Redis subscription and its own copy of the whole market. A phone never touches Redis: its subscribe is answered from memory. That makes a reconnect storm (2,000 phones in a second) cost zero Redis reads. Android analogy: one `Flow` collected once into a `StateFlow`, with every screen reading the `StateFlow`, rather than each screen opening its own network call.
+
+### Subscribe first, then read
+To join a live stream without missing anything: subscribe to the changes, wait for the confirmation, THEN read the snapshot. Any change after the snapshot arrives as a message; one already in the snapshot has a seq ≤ the snapshot's, and is ignored. The other order (read, then subscribe) has a window in which a change is in neither. Per phone, the same rule becomes "no `await` inside `subscribe()`": joining the listeners and copying the state happen in one step of the event loop, so no batch can land between them.
+
+### Conflation: a set, not a queue
+A phone on 5 s that's sent 20 batches per period doesn't need 20 messages, only each coin's latest price. So each phone keeps the SET of coins that moved, and the price is read from the hub when it's time to send. Memory per phone is bounded by the catalogue (32 coins), however slow the phone is. A queue would grow without limit behind a slow phone. This is `StateFlow` vs `SharedFlow(replay = ∞)`.
+
+### A slow phone must only slow itself
+Each phone has its own sender task. A phone that stops reading fills its TCP buffer, then uvicorn's, then our send waits. Only that phone's task waits; the hub never waits for anyone. After 10 s the send gives up and the phone is closed with `slow_consumer`. uvicorn writes a frame only once the socket can take it, so giving up never leaves half a frame on the wire.
+
+### One writer
+The receiver never sends; it puts answers (snapshot, pong, error) in the outbox and wakes the sender. With two writers, a `quotes` built before a subscribe could go out after its snapshot and overwrite newer state on the phone. One writer per connection makes the order a fact, not a hope.
+
+### Sequence numbers make the server honest
+`seq` numbers the market's batches. The hub ignores a batch at or below its seq (a duplicate). A jump means a batch was lost (a Redis hiccup): the hub applies what it got, then rereads the snapshot and sends phones the difference. The phone's rule is simple: after seq S, its coins are exactly the market at S.
+
+### Deploys: say goodbye, with a random "come back in"
+On SIGTERM every phone gets `closing {retryMs: random 1–10 s}`. Without the randomness, every phone of a restarting server comes back in the same second (a thundering herd). The measurement found a twist: uvicorn's own shutdown closes every WebSocket itself, within 0.1 s, with no reason and no wait. Our goodbyes have to go out BEFORE uvicorn is told about the signal. FlagKit's SSE streams didn't hit this because uvicorn waits for HTTP responses instead of closing them.
+
+### Push what time does
+A price going stale is an event no batch announces. The hub keeps a min-heap of "turns stale at" moments, checks it every second, and pushes the coins whose moment passed with `"stale": true`. That's the same structure a timer wheel or a scheduler uses: the next deadline is always at the top.
+
+### Measuring a WebSocket server
+- **Measure at the phone:** "how old is the freshest quote when the phone gets it" includes batching, pacing and the network.
+- **Memory per socket** = RSS with N phones minus RSS before, over N, taken as a median of samples.
+- **CPU per 1,000 phones** = process CPU time over wall time.
+- **A storm** is measured by stopping a server under load and counting reconnects per second on the other.
+- **The client load generator costs CPU too:** report it, so nobody mistakes the client's limits for the server's.
+- **The kernel has limits** (the listen backlog: 128 on macOS) that show up only at thousands.
+
+### Compression is a trade, so measure both sides
+Per-message deflate keeps a compressor per connection, and its history makes a stream of similar JSON messages ~9× smaller (4.3 KB → 0.46 KB). The price is ~40 KB of memory and ~3–4 % of a core per 1,000 phones. For phones on mobile data, whose radio stays awake for every byte, that's worth it.
+

@@ -32,7 +32,7 @@
 
   174 tests, mutation check 29/29. Measured: 1,000 ticks/s = 4.7 % of a core; takeover after `kill -9` = 57 ms of silence (normal 50 ms), seq consecutive and prices continuous. Found: iOS's 0.0001 price floor (SHIB +315 % on its first tick), and a graceful-stop crash (fixed). See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
   - **Changed in Phase 2:** `quotes_latest` has `quoted_at` (the sketch's `exchange_time`), `received_at` and `seq`. The seq numbers market BATCHES, not single ticks. Gzip arrived here (Phase 1 had left it for the prepared snapshot).
-- **Phase 3 built** (2026-12-14), waiting for review:
+- **Phase 3 committed** (`088199b`, 2026-12-14):
   - `CoinbaseFeed` (Coinbase Exchange's public WebSocket): subscribe, per-product heartbeats as "repeat" ticks, a 5 s silence watchdog, full-jitter backoff, sequence order, missed trades refetched over REST;
   - `PollingFeed` (CoinGecko `/simple/price` every 60 s for EVERY coin), merged with `CombinedFeed`; `coin_sources` from Coinbase's product list (26 of 32 coins, 27 after Render's rename), the rest polled;
   - `MarketState`: primary/fallback (CoinGecko takes over after 60 s, Coinbase takes back), the bad-tick filter with confirmation, re-sends every 15 s; `stale` on every quote (60 s, 180 s for polled);
@@ -40,6 +40,14 @@
 
   231 tests (+ 3 opt-in live), mutation check 64/64. Measured live: trade → subscriber p50 225 ms / p99 887 ms, ingester 1.9 % of a core, 72 CoinGecko calls an hour. The live check found three bugs (fixed): a pretend price refusing the real one, a 10 s close wait on dead connections, quiet coins stuck on the fallback. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
   - **Changed in Phase 3:** Coinbase *Exchange* (`ws-feed.exchange.coinbase.com`), not Advanced Trade: it has per-product sequences, trade ids and `last_trade_id` heartbeats. CoinGecko polls every coin, not only the unmapped ones (one call either way), so it's everyone's fallback. Sources are refreshed every 30 min, not with the catalogue. A `stale` field was added to quotes (the sketch had age only).
+- **Phase 4 built** (2026-12-15), waiting for review:
+  - `GET /v1/ws` and `docs/STREAM_PROTOCOL.md` v1: `subscribe {coins | "all", throttleMs 1000/2000/5000}` (replaces, answered with a snapshot), `unsubscribe` (Paused), `ping`; `hello`, `snapshot`, `quotes`, `heartbeat`, `pong`, `error`, `closing {reason, retryMs}`; close codes per reason;
+  - `QuoteHub` per API process: one Redis subscription, the whole market in memory (subscribe-then-snapshot), a synchronous join per phone, batch gaps repaired from the snapshot, Redis outages survived with phones connected, stale pushed by a deadline heap;
+  - per phone: a receiver and a single sender, conflation by a set of changed coins, the phone's pace, heartbeats, a 10 s send limit (`slow_consumer`), ~1 h max age, size/rate limits, caps per process and per IP;
+  - a drain on SIGTERM that sends every `closing` (random 1–10 s) BEFORE uvicorn's own shutdown.
+
+  260 tests (+ 3 opt-in live), mutation check 20/20. Measured: 2,000 phones at 1 msg/s = 15 % of a core per 1,000 phones, 94 KB per phone (53 KB without compression), freshest quote at the phone p50 116 ms / p99 270 ms; 5,000 phones p99 336 ms. The storm measurement found that uvicorn closes WebSockets itself on shutdown (all 2,000 back within 1.2 s); with the drain first, reconnects spread over 10 s (busiest second 245). See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
+  - **Changed in Phase 4:** `heartbeat` was added to the server's messages (the sketch had only WebSocket pings, which apps can't see). `auth` and `alert` stay for Phase 7. Compression is on (9× fewer bytes).
 
 ---
 

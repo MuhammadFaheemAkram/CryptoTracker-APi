@@ -11,7 +11,7 @@ New feature later? Add its router file and one include_router line here.
 from fastapi import APIRouter
 
 from app.api.openapi_errors import errors
-from app.api.routes import auth, market, me
+from app.api.routes import auth, market, me, stream
 
 # The errors each group of routes can return, documented in /openapi.json
 # (app/api/openapi_errors.py). Route-specific ones (404, 409, 429) are
@@ -24,3 +24,4 @@ api_router = APIRouter()
 api_router.include_router(auth.router, responses=errors(400, 422))
 api_router.include_router(me.router, responses=PRIVATE)
 api_router.include_router(market.router, responses=errors(422))
+api_router.include_router(stream.router)

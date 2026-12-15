@@ -1,0 +1,5 @@
+{
+  "type": "closing",
+  "reason": "server_restart",
+  "retryMs": 4321
+}

@@ -1,0 +1,12 @@
+{
+  "type": "hello",
+  "protocol": 1,
+  "serverTime": "2026-12-13T12:00:30.000Z",
+  "heartbeatMs": 15000,
+  "throttleOptionsMs": [
+    1000,
+    2000,
+    5000
+  ],
+  "maxCoins": 250
+}
