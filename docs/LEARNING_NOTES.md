@@ -84,3 +84,56 @@ FlagKit built a flags snapshot once per revision. Here the list is built once pe
 
 ### Measure takeovers with markers, not clocks
 Two attempts to spot the new leader's first batch by timing were wrong. A graceful leader unlocks before its process exits, so the two overlap, and in a fast market every batch carries every coin. The new leader logs "starting after seq S", so its first batch is exactly S + 1. When a measurement says something surprising, check the measurement first.
+
+---
+
+## Phase 3: Real Market Data
+
+### Behind the same interface, at last
+Both apps' roadmaps promised "a real WebSocket behind the same interface; the pipelines should not change shape at all". On the server that promise held: `CoinbaseFeed` and `PollingFeed` are two more `MarketFeed`s, `CombinedFeed` merges them (Flow's `merge`), and the market state, Redis, PostgreSQL and the API didn't change shape. What changed is what a tick may do, because real sources disagree, go quiet and lie.
+
+### A WebSocket client that survives the internet
+- **Subscribe at once:** Coinbase closes a connection that hasn't subscribed within 5 s.
+- **A watchdog, not trust:** TCP can keep a dead connection "open" for minutes (a half-open socket). Coinbase sends a heartbeat per product every second, so 5 s of total silence means dead: close it and reconnect.
+- **Full-jitter backoff:** wait `random(0, min(cap, base × 2^attempt))`. Without the randomness, every server that lost the exchange at the same moment reconnects at the same moment, again and again (a thundering herd). The attempt count resets once a connection stays up 10 s, so a server that accepts and drops can't make us hammer it.
+- **Every reconnect is a fresh start:** subscribe again, and Coinbase sends the last trade of every product first. Nothing has to be caught up by hand.
+
+### Sequence numbers say "out of order", heartbeats say "missed"
+Ticker sequence numbers jump by thousands between trades, because they count every order-book event. So a jump isn't a gap, but a number at or below the last one is a duplicate or late message, and is dropped. A *missed* trade shows up differently: the heartbeat names a newer `last_trade_id` than any ticker we got. That's when the feed asks the REST API for the last trade, at most once per product every 30 s.
+
+### Quiet is not stale
+Shiba Inu traded once in 30 s. If "age" meant "time since the last trade", every quiet coin would look broken. Coinbase's heartbeat says "the last trade is still N", which is a *repeat*: it proves the price we hold is current without moving it. The leader re-sends an unchanged quote every 15 s, so its `updatedAt` reaches phones, and `stale` only means "we really don't know".
+
+### Primary and fallback, for free
+Every coin has a primary source (Coinbase for 26 of 32, CoinGecko for the rest). CoinGecko is polled for *every* coin anyway: one request for 32 ids costs the same as for 6. Those extra ticks are ignored while Coinbase's price is fresh and take over the moment it isn't. A Coinbase outage then costs nothing and loses no coin. Coinbase's first tick after the outage takes the coin back.
+
+### One bad tick must not reach every phone
+A trade 50 % away from the market (a fat finger, a broken message) would show on every screen and, from Phase 7, fire every alert. So a jump bigger than `max(5 %, 50 × the coin's typical move)` is *held*, and the next real price decides. A repeat can't confirm (it's the same trade again), but a second source can: CoinGecko agreeing that Bitcoin really fell confirms Coinbase's jump. Only a *fresh* price is protected: after an outage, any price is believable.
+
+The live-market test found a bug here. A confirmation used to apply the *confirming* tick, so Coinbase's jump confirmed by CoinGecko left CoinGecko's price in place. Coinbase's heartbeats repeat *its* price, which we no longer held, so a quiet coin sat on the fallback until its next trade. Now the held tick is applied, and the confirming one is judged by the usual rules.
+
+### Floats can't be money, even on the way in
+CoinGecko sends `3.210821887336593e-06`. `json.loads` turns that into a binary float before any code sees it. `json.loads(body, parse_float=Decimal)` makes every number the exact Decimal of its text, so nothing ever passes through float. Then polled prices keep 8 significant digits: a float's last digits are noise, not cents somebody paid.
+
+### A rate limit is per key, so the bucket lives in Redis
+The worker and the ingester both call CoinGecko with the same key (or IP). Two in-memory buckets would each spend the whole budget. One token bucket in Redis, taken by a Lua script that reads Redis's own clock, is shared by every process. A 429 sets a shared "blocked until", so the process that wasn't refused backs off too. The bucket fails open: it guards against a bug or a retry loop, and must never be why the market stops.
+
+### The id never changes; the symbol does
+Render's symbol went from RNDR to RENDER, and CoinGecko is asked *by id*, so `render-token` is still `render-token`. The refresh updates the symbol and tells the worker to remap sources at once: RNDR-USD is delisted, but RENDER-USD trades, so Render moved from the polled fallback to live trades without anyone touching it. Phones keyed by id never noticed. MATIC is the other kind of change: migrated to POL (a *different* coin), its CoinGecko data frozen since February. The catalogue says so (`rank: null`, `market_data_at` from February) and the quote says `stale`. Delisting it is a decision for a human, not for a cron job.
+
+### The truth can be null; a glitch shouldn't be
+A field that comes back null keeps its last good value, except where null *is* the truth: an unranked coin, or a coin with no fixed supply. Telling the two apart is a per-field decision, written down next to the field.
+
+### What only the real thing found
+Every test passed, and the live check still found three bugs, all at the seams between "correct" rules:
+- **Pretend vs real:** "never go back in time" is right between real prices, but a *simulated* price dated December blocked CoinGecko's real (February) MATIC price forever. Times only compare between real sources.
+- **A library default:** `websockets` waits 10 s for a dead peer to answer our close frame. The watchdog's 5 s became 15 s, and a shutdown took 10 s. Defaults are decisions someone made for a different program; read the timeouts of every network call.
+- **Two rules that each made sense:** "a fallback is used while the primary is stale" plus "a repeat never moves a price" left a quiet coin on CoinGecko for minutes after Coinbase came back. The primary's heartbeat is now judged like a trade.
+
+And the measurement itself was wrong at first: start-up batches waiting in a buffer were timed when read ("p99 71 s"). Dump the raw data before believing a percentile.
+
+### Testing a network client without the network
+- **Recordings:** 10 s of Coinbase's real feed and CoinGecko's real answers, replayed through the parser. Real data catches what hand-made examples miss (the snapshot tickers' old times, float formats).
+- **A fake exchange:** a real WebSocket server on 127.0.0.1 that drops the connection, goes silent, loses a trade, or isn't there at all. The client under test is the real one, and so is its timing.
+- **A dead peer in raw TCP:** it accepts the handshake, then never sends or reads another byte. A WebSocket server library always answers a close frame politely, so it can't play a machine that vanished.
+- **One opt-in live test** (`LIVE_TESTS=1`), for the one thing no fake can check: that the real services still speak the format we expect.

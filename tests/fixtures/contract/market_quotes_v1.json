@@ -7,224 +7,256 @@
       "price": "67301.42",
       "change24hPct": 2.5,
       "source": "simulated",
-      "updatedAt": "2026-12-13T12:00:31.250Z"
+      "updatedAt": "2026-12-13T12:00:31.250Z",
+      "stale": false
     },
     {
       "coinId": "ethereum",
       "price": "3512.18",
       "change24hPct": -1.24,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "tether",
       "price": "1.0002",
       "change24hPct": 0.01,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "binancecoin",
       "price": "592.4",
       "change24hPct": 0.86,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "solana",
       "price": "148.92",
       "change24hPct": 6.08,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "usd-coin",
       "price": "0.9999",
       "change24hPct": -0.01,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "ripple",
       "price": "0.5241",
       "change24hPct": -2.13,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "dogecoin",
       "price": "0.1482",
       "change24hPct": 4.72,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "cardano",
       "price": "0.4418",
       "change24hPct": -0.94,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "shiba-inu",
       "price": "0.00002404562",
       "change24hPct": -0.23,
       "source": "simulated",
-      "updatedAt": "2026-12-13T12:00:31.250Z"
+      "updatedAt": "2026-12-13T12:00:31.250Z",
+      "stale": false
     },
     {
       "coinId": "avalanche-2",
       "price": "27.84",
       "change24hPct": 3.16,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "tron",
       "price": "0.1215",
       "change24hPct": 1.32,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "chainlink",
       "price": "14.26",
       "change24hPct": 2.84,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "polkadot",
       "price": "6.12",
       "change24hPct": -1.58,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "bitcoin-cash",
       "price": "402.15",
       "change24hPct": 1.02,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "near",
       "price": "5.84",
       "change24hPct": 5.21,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "matic-network",
       "price": "0.582",
       "change24hPct": -3.44,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "litecoin",
       "price": "72.48",
       "change24hPct": 0.62,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "leo-token",
       "price": "5.72",
       "change24hPct": 0.14,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "dai",
       "price": "0.9998",
       "change24hPct": 0.0,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "internet-computer",
       "price": "10.42",
       "change24hPct": -2.06,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "uniswap",
       "price": "7.94",
       "change24hPct": 1.88,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "aptos",
       "price": "8.64",
       "change24hPct": 4.02,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "ethereum-classic",
       "price": "24.16",
       "change24hPct": 0.94,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "stellar",
       "price": "0.1098",
       "change24hPct": -1.12,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "cosmos",
       "price": "6.94",
       "change24hPct": 1.44,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "filecoin",
       "price": "4.88",
       "change24hPct": -2.42,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "hedera-hashgraph",
       "price": "0.0724",
       "change24hPct": 2.68,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "render-token",
       "price": "6.42",
       "change24hPct": 7.86,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "arbitrum",
       "price": "0.7412",
       "change24hPct": -4.18,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "optimism",
       "price": "1.68",
       "change24hPct": 3.32,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     },
     {
       "coinId": "vechain",
       "price": "0.0268",
       "change24hPct": -0.86,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     }
   ]
 }

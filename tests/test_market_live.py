@@ -43,6 +43,7 @@ async def test_live_prices_come_from_the_snapshot_and_the_rest_from_postgresql(c
         "change24hPct": 3.1,
         "source": "simulated",
         "updatedAt": "2026-12-13T12:00:32.000Z",
+        "stale": False,
     }
     assert coin_in(body, "ethereum")["quote"]["source"] == "seed"  # not in the snapshot yet
     one = (await client.get(f"{API}/market/coins/bitcoin")).json()
@@ -59,6 +60,7 @@ async def test_the_quotes_snapshot_with_its_seq(client, market, redis):
         "change24hPct": 2.41,
         "source": "seed",
         "updatedAt": "2026-12-13T12:00:30.000Z",
+        "stale": False,
     }
 
     await publish(redis, live("tether", "1.0004"), seq_floor=7)
@@ -179,3 +181,43 @@ async def test_either_representations_etag_gets_a_304(client, market):
 async def test_gzip_refused_with_q_0_is_not_sent(client, market):
     response = await client.get(f"{API}/market/coins", headers={"Accept-Encoding": "gzip;q=0, identity"})
     assert "Content-Encoding" not in response.headers
+
+
+# --- Phase 3: stale quotes ------------------------------------------------------------
+
+
+def aged(coin_id: str, source: str, seconds_old: float) -> LiveQuote:
+    moment = FROZEN_NOW - timedelta(seconds=seconds_old)
+    return LiveQuote(coin_id, Decimal("1.5"), 0.5, source, moment, moment)
+
+
+async def test_a_quote_is_stale_by_its_sources_own_limit(client, market, redis):
+    await publish(
+        redis,
+        aged("bitcoin", "coinbase", 59),  # live trades: 60 s
+        aged("ethereum", "coinbase", 61),
+        aged("tron", "coingecko", 120),  # polled: 180 s
+        aged("leo-token", "coingecko", 181),
+    )
+    quotes = {}
+    for quote in (await client.get(f"{API}/market/quotes")).json()["quotes"]:
+        quotes[quote["coinId"]] = quote["stale"]
+    assert (quotes["bitcoin"], quotes["ethereum"], quotes["tron"], quotes["leo-token"]) == (False, True, False, True)
+    one = (await client.get(f"{API}/market/coins/ethereum")).json()
+    assert one["coin"]["quote"]["stale"] is True
+
+
+async def test_a_cached_document_turns_stale_with_time_alone(client, market, redis, frozen_clock, monkeypatch):
+    """No new batch at all, the clock moves past Bitcoin's 60 s: the list must say so."""
+    # The tests re-read the catalogue on every request (a new document every
+    # time); here the catalogue stays cached, so only the TIME can rebuild it.
+    monkeypatch.setattr(settings, "catalogue_cache_seconds", 300)
+    await publish(redis, aged("bitcoin", "coinbase", 50))
+    first = await client.get(f"{API}/market/coins")
+    assert coin_in(first.json(), "bitcoin")["quote"]["stale"] is False
+    frozen_clock.set("2026-12-13T12:00:39Z")  # 59 s old: the cached bytes are still right
+    assert (await client.get(f"{API}/market/coins")).headers["ETag"] == first.headers["ETag"]
+    frozen_clock.set("2026-12-13T12:00:41Z")  # 61 s old
+    later = await client.get(f"{API}/market/coins", headers={"If-None-Match": first.headers["ETag"]})
+    assert later.status_code == 200  # the phone's copy says "live": it is not current any more
+    assert coin_in(later.json(), "bitcoin")["quote"]["stale"] is True

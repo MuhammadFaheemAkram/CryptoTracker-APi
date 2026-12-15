@@ -7,9 +7,11 @@ A Tick is ONE price for ONE coin at ONE moment, as a source reports it. The
 ingester doesn't care where it came from:
 
     Phase 2   SimulatedFeed   the apps' random walk (app/market/simulated_feed.py)
-    Phase 3   CoinbaseFeed    an exchange's public WebSocket
-              PollingFeed     a REST API asked every ~60 s, for coins the
-                              exchange doesn't list
+    Phase 3   CoinbaseFeed    an exchange's public WebSocket (app/market/coinbase_feed.py)
+              PollingFeed     CoinGecko asked every 60 s, for coins the
+                              exchange doesn't list, and as everyone's
+                              fallback (app/market/polling_feed.py)
+              CombinedFeed    several feeds as one stream (app/market/combined_feed.py)
 
 Android analogy: exactly the apps' plan. Both apps' roadmaps say "a real
 WebSocket behind the same interface; the pipelines should not change shape
@@ -21,6 +23,11 @@ ticker sends `open_24h`; the simulated market knows its baseline). The 24 h
 change is always computed FROM it and the current price (app/market/state.py),
 never added up tick by tick: the apps' PriceTicker documents why (accumulated
 drift reads +40 % while the price has barely moved).
+
+is_repeat (Phase 3): the source says "NO new trade since; the last price still
+stands" (Coinbase's heartbeat, every second, for a coin nobody traded). A
+repeat never MOVES a price: it only proves the price we hold is still
+current, so its age stays honest (a quiet coin is not a stale one).
 """
 
 from collections.abc import AsyncIterator
@@ -35,8 +42,9 @@ class Tick:
     coin_id: str
     price: Decimal
     exchange_time: datetime  # when the price was TRUE, by the source's clock
-    source: str  # "simulated", later "coinbase" / "coingecko"
+    source: str  # "simulated", "coinbase", "coingecko"
     open_24h: Decimal | None = None  # the price 24 hours ago, when the source knows it
+    is_repeat: bool = False  # "no new trade since": confirms the price, never moves it
 
 
 class MarketFeed(Protocol):

@@ -4,6 +4,8 @@ The market's two tables: what a coin IS, and what it COSTS right now.
     coins           the catalogue: name, rank, supply, market cap ...
                     changes every few minutes at most (Phase 3 refreshes it
                     from CoinGecko every 5 minutes)
+    coin_sources    where each coin's PRICE comes from (Phase 3): an
+                    exchange product (Coinbase "BTC-USD") and/or CoinGecko
     quotes_latest   one row per coin: its latest price
                     changes many times a second from Phase 2 (in memory and
                     Redis first; this table is the durable copy)
@@ -72,6 +74,11 @@ class Coin(TimestampMixin, Base):
 
     # False = delisted: left out of the market list, still found by id.
     is_listed: Mapped[bool] = mapped_column(server_default=text("true"))
+    # When CoinGecko last updated this coin's market data, as of our last
+    # refresh (Phase 3). A coin whose data stopped moving months ago (MATIC
+    # since its migration to POL) is visible here: a fact for a human to act
+    # on, never a reason to delete or rename anything automatically.
+    market_data_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     def __repr__(self) -> str:
         return f"<Coin {self.id} {self.symbol}>"
@@ -105,7 +112,7 @@ class LatestQuote(Base):
     price: Mapped[Decimal] = mapped_column(Money)
     # Percent (2.41 = +2.41 %), a display figure: DOUBLE PRECISION is enough.
     change_24h_pct: Mapped[float] = mapped_column(Double)
-    # seed / simulated / coinbase / coingecko (Phases 2-3)
+    # seed / simulated / coinbase / coingecko (Phases 1-3)
     source: Mapped[str] = mapped_column(String(20))
     # When this price was TRUE (not when the row was written).
     quoted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -114,6 +121,41 @@ class LatestQuote(Base):
 
     def __repr__(self) -> str:
         return f"<LatestQuote {self.coin_id} {self.price}>"
+
+
+class CoinSource(Base):
+    """
+    Where a coin's price comes from (Phase 3). One row per (coin, venue):
+
+        bitcoin       coinbase    BTC-USD    priority 1   (live, every trade)
+        bitcoin       coingecko   bitcoin    priority 2   (polled every 60 s)
+        tron          coingecko   tron       priority 2   (Coinbase has no TRX-USD)
+
+    The ENABLED row with the lowest priority is the coin's PRIMARY source.
+    Every other one is a fallback, used only while the primary's price is
+    stale (app/market/state.py): when Coinbase is unreachable, CoinGecko's
+    polled prices keep the market moving at no extra cost (the poller asks for
+    every coin in one request anyway).
+
+    Built by the worker (app/services/sources_refresh.py) from Coinbase's
+    product list and the coin's CURRENT symbol, so a rename (RNDR -> RENDER)
+    finds the new product by itself. A human can set enabled = false on a
+    wrong match (two coins sharing a symbol): the worker never turns it back
+    on.
+    """
+
+    __tablename__ = "coin_sources"
+    __table_args__ = (CheckConstraint("priority >= 1", name="priority_positive"),)
+
+    coin_id: Mapped[str] = mapped_column(ForeignKey("coins.id", ondelete="CASCADE"), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(20), primary_key=True)  # coinbase / coingecko
+    product_id: Mapped[str] = mapped_column(String(64))  # "BTC-USD" on Coinbase, the coin id on CoinGecko
+    priority: Mapped[int] = mapped_column(Integer)
+    enabled: Mapped[bool] = mapped_column(server_default=text("true"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    def __repr__(self) -> str:
+        return f"<CoinSource {self.coin_id} {self.venue} {self.product_id}>"
 
 
 # THE INGESTER'S TERM NUMBER (Phase 2): every process that becomes the leader

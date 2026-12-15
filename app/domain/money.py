@@ -114,3 +114,50 @@ def decimal_to_text(value: Decimal) -> str:
     # (Decimal("1.3245E+12")); format "f" writes it out as plain digits again.
     # MONEY_CONTEXT: see the 28-digit trap above.
     return format(value.normalize(MONEY_CONTEXT), "f")
+
+
+# --- Amounts from upstream APIs (Phase 3) -----------------------------------
+
+_SMALLEST_STEP = Decimal(1).scaleb(-MAX_FRACTION_DIGITS)  # 1e-18: the column's last digit
+_LARGEST = Decimal(10) ** MAX_INTEGER_DIGITS
+
+
+def round_significant(value: Decimal, digits: int) -> Decimal:
+    """
+    Keep `digits` significant digits (and never more than 18 decimal places).
+
+        round_significant(Decimal("46683.95146672096"), 8)       -> 46683.951
+        round_significant(Decimal("0.000003210821887336593"), 8) -> 0.0000032108219
+
+    For prices that arrive as JSON FLOATS (CoinGecko): a float carries
+    15-17 significant digits, and an average across exchanges isn't
+    meaningful to the 17th. Rounding here means the digits we store and send
+    are digits somebody measured.
+    """
+    if value == 0:
+        return Decimal(0)
+    step = Decimal(1).scaleb(value.adjusted() - (digits - 1))
+    if step < _SMALLEST_STEP:
+        step = _SMALLEST_STEP
+    return value.quantize(step, context=MONEY_CONTEXT)
+
+
+def upstream_amount(value: object) -> Decimal | None:
+    """
+    A number from an upstream's JSON (parsed with parse_float=Decimal, so
+    never a float) -> an amount NUMERIC(38, 18) can hold, or None.
+
+    None for: null, negative, NaN, or too big for the column. The caller keeps
+    its last good value instead (app/services/catalogue_refresh.py).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        value = Decimal(repr(value))  # never expected: parse with parse_float=Decimal
+    if isinstance(value, int):
+        value = Decimal(value)
+    if not isinstance(value, Decimal) or not value.is_finite() or value < 0 or value >= _LARGEST:
+        return None
+    if value.as_tuple().exponent < -MAX_FRACTION_DIGITS:
+        value = value.quantize(_SMALLEST_STEP, context=MONEY_CONTEXT)
+    return value

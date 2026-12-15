@@ -159,9 +159,27 @@ async def test_saving_writes_only_moved_coins_with_the_seq_and_never_goes_back_i
     async with TestSessionLocal() as session:
         await session.execute(update(LatestQuote).where(LatestQuote.coin_id == "bitcoin").values(quoted_at=FROZEN_NOW + timedelta(hours=1)))
         await session.commit()
-    state.apply(tick("bitcoin", "1", 6), FROZEN_NOW)
+    # (A small move: since Phase 3 a 68000 -> 1 tick would be held as a jump
+    # and never reach the save, so this check would test nothing.)
+    assert state.apply(tick("bitcoin", "68010", 6), FROZEN_NOW)
+    assert await engine.persist() == 1  # the write was sent...
+    assert (await saved_quotes())["bitcoin"].price == Decimal("68000")  # ...and changed nothing
+
+
+async def test_a_saved_pretend_price_is_replaced_by_an_older_real_one(leader, redis):
+    """PostgreSQL keeps the same rule as MarketState: real beats pretend, whatever the times."""
+    engine = make_engine(leader, redis)
+    state = await engine.start()
+    await engine.publish()
     await engine.persist()
-    assert (await saved_quotes())["bitcoin"].price == Decimal("68000")
+    async with TestSessionLocal() as session:  # the saved row: simulated, dated in an hour
+        await session.execute(update(LatestQuote).where(LatestQuote.coin_id == "bitcoin").values(quoted_at=FROZEN_NOW + timedelta(hours=1)))
+        await session.commit()
+    real = Tick("bitcoin", Decimal("68010"), FROZEN_NOW + timedelta(seconds=6), "coinbase", None)
+    assert state.apply(real, FROZEN_NOW + timedelta(seconds=6))
+    await engine.persist()
+    saved = (await saved_quotes())["bitcoin"]
+    assert (saved.price, saved.source) == (Decimal("68010"), "coinbase")
 
 
 async def test_a_newer_leader_in_redis_fences_this_one(leader, redis):

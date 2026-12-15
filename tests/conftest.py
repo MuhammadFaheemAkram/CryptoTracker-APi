@@ -116,7 +116,7 @@ async def clean_tables():
     yield
     async with test_engine.begin() as connection:
         await connection.execute(
-            text("TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest RESTART IDENTITY CASCADE")
+            text("TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest, coin_sources RESTART IDENTITY CASCADE")
         )
     await get_redis().flushdb()
     await close_redis()  # each test's event loop gets its own connections

@@ -1,7 +1,10 @@
 # Runtime dependencies (pinned: the same versions as FlagKit).
 # Phase 2: redis (the market snapshot + pub/sub), pinned below 6 because arq
-# (Phase 3) needs redis-py < 6, as in FlagKit. Later phases add theirs: arq,
-# websockets (Phase 3, the exchange feed), OpenTelemetry (Phase 8).
+# needs redis-py < 6, as in FlagKit.
+# Phase 3: arq (the worker), websockets (Coinbase's feed), httpx (CoinGecko,
+# Coinbase REST) and certifi (CA certificates for both): the last three came
+# with fastapi[standard] already; pinned here because our code uses them
+# directly now. Phase 8 adds OpenTelemetry.
 fastapi[standard]==0.165.0
 uvicorn==0.54.0
 SQLAlchemy[asyncio]==2.1.9
@@ -12,3 +15,7 @@ pydantic-settings==2.16.3
 pwdlib[argon2]==0.4.2
 PyJWT==2.15.1
 redis==5.3.1
+arq==0.28.0
+websockets==17.4
+httpx==0.29.0
+certifi==2026.11.20

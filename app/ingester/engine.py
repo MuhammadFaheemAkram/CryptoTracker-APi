@@ -3,12 +3,16 @@ THE MARKET ENGINE: what the leader does while it leads.
 
     start()                 load the catalogue + the freshest prices we have
                             (Redis's snapshot if it's newer than quotes_latest)
-    run(stop) = four tasks on one event loop:
+    run(stop) = five tasks on one event loop:
 
       consume    async for tick in feed.ticks(): state.apply(tick)
       publish    every 250 ms: what moved -> Redis (snapshot + batch channel)
       persist    every 5 s:    what moved -> quotes_latest
       watch      every 1 s:    is the advisory lock still ours?
+      catalogue  every 60 s:   did the coins or their sources change (the
+                               worker listed a coin, found a renamed symbol
+                               on Coinbase)? Then the feeds are REBUILT in
+                               place: consume swaps them, nothing restarts.
 
     When any task fails, all stop. Two failures are expected, and the
     process simply goes back to standby (app/ingester/__main__.py):
@@ -46,7 +50,7 @@ from redis.exceptions import RedisError
 
 from app.core import clock
 from app.ingester.leader import LeaderLock
-from app.ingester.quote_store import CatalogueCoin, load_catalogue, load_quotes, save_quotes
+from app.ingester.quote_store import CatalogueCoin, catalogue_fingerprint, load_catalogue, load_quotes, save_quotes
 from app.market.snapshot import WriteResult, read_snapshot, write_batch
 from app.market.state import LiveQuote, MarketState
 from app.market.ticks import MarketFeed
@@ -56,6 +60,12 @@ logger = logging.getLogger(__name__)
 SUMMARY_EVERY_SECONDS = 60.0
 
 FeedFactory = Callable[[list[CatalogueCoin], MarketState], MarketFeed]
+PrimarySources = Callable[[list[CatalogueCoin]], dict[str, str]]
+
+
+def no_primary_sources(catalogue: list[CatalogueCoin]) -> dict[str, str]:
+    """The simulated market (and most tests): one source, no primary/fallback rules."""
+    return {}
 
 
 def quote_from_snapshot(entry: dict, received_at: datetime) -> LiveQuote:
@@ -80,6 +90,8 @@ class MarketEngine:
         persist_interval_seconds: float,
         check_interval_seconds: float,
         now: Callable[[], datetime] | None = None,
+        primary_sources: PrimarySources = no_primary_sources,
+        catalogue_check_seconds: float = 60.0,
     ):
         self.lock = lock
         self.redis = redis
@@ -88,8 +100,14 @@ class MarketEngine:
         self.persist_interval_seconds = persist_interval_seconds
         self.check_interval_seconds = check_interval_seconds
         self._now = now
+        self._primary_sources = primary_sources
+        self.catalogue_check_seconds = catalogue_check_seconds
         self.state: MarketState | None = None
         self.catalogue: list[CatalogueCoin] = []
+        self._fingerprint: tuple = ()
+        self.feed: MarketFeed | None = None
+        self.feed_rebuilds = 0
+        self._rebuild = asyncio.Event()
         self.batches_published = 0
         self._redis_failing = False
         self._next_summary: float | None = None
@@ -118,6 +136,7 @@ class MarketEngine:
         before.
         """
         self.catalogue = await load_catalogue(self.lock)
+        self._fingerprint = catalogue_fingerprint(self.catalogue)
         known = set()
         for coin in self.catalogue:
             known.add(coin.coin_id)
@@ -139,7 +158,12 @@ class MarketEngine:
         for coin_id, quote in quotes.items():
             if coin_id in known:
                 followed[coin_id] = quote
-        self.state = MarketState(known_coins=known, quotes=followed, last_seq=last_seq)
+        self.state = MarketState(
+            known_coins=known,
+            quotes=followed,
+            last_seq=last_seq,
+            primary_sources=self._primary_sources(self.catalogue),
+        )
         self.state.mark_all_for_publish()
         self.state.mark_all_for_persist()
         return self.state
@@ -185,14 +209,30 @@ class MarketEngine:
             raise
         return len(batch)
 
+    async def check_catalogue(self) -> bool:
+        """
+        Re-read the catalogue and its sources. Changed -> the market state
+        learns the new coins and primaries, and consume rebuilds the feeds.
+        """
+        assert self.state is not None
+        catalogue = await load_catalogue(self.lock)
+        fingerprint = catalogue_fingerprint(catalogue)
+        self.catalogue = catalogue  # the sparklines may have changed: keep the latest
+        if fingerprint == self._fingerprint:
+            return False
+        self._fingerprint = fingerprint
+        known = set()
+        for coin in catalogue:
+            known.add(coin.coin_id)
+        self.state.set_catalogue(known, self._primary_sources(catalogue))
+        self._rebuild.set()
+        logger.info("The catalogue or its sources changed (%s coins): rebuilding the feeds.", len(known))
+        return True
+
     async def run(self, stop: asyncio.Event) -> None:
         """Lead until `stop` is set (graceful) or leadership is lost (raises)."""
         state = await self.start()
-        feed = self.feed_factory(self.catalogue, state)
-        logger.info(
-            "Leading as term %s: %s coins, feed '%s', starting after seq %s.",
-            self.term, len(state.quotes), feed.name, state.last_seq,
-        )
+        logger.info("Leading as term %s: %s coins, starting after seq %s.", self.term, len(state.quotes), state.last_seq)
         await self.publish()  # the complete snapshot, at once
 
         # The feed can be cancelled at any moment (it only touches memory).
@@ -200,11 +240,12 @@ class MarketEngine:
         # leaves the leader's connection in an unknown state, and SQLAlchemy
         # refuses to use it again (PendingRollbackError), so the final save
         # of a graceful stop would fail. They check `stop` BETWEEN writes.
-        consume = asyncio.create_task(self._consume(feed), name="consume")
+        consume = asyncio.create_task(self._consume(), name="consume")
         loops = [
             asyncio.create_task(self._every(self.publish_interval_seconds, self._publish_and_report, stop), name="publish"),
             asyncio.create_task(self._every(self.persist_interval_seconds, self.persist, stop), name="persist"),
             asyncio.create_task(self._every(self.check_interval_seconds, self.lock.check, stop), name="watch"),
+            asyncio.create_task(self._every(self.catalogue_check_seconds, self.check_catalogue, stop), name="catalogue"),
         ]
         stopper = asyncio.create_task(stop.wait(), name="stop")
         workers = [consume] + loops
@@ -237,7 +278,32 @@ class MarketEngine:
         await self.persist()
         logger.info("Stopped leading (term %s) after seq %s.", self.term, state.last_seq)
 
-    async def _consume(self, feed: MarketFeed) -> None:
+    async def _consume(self) -> None:
+        """
+        The current feed's ticks -> the market state. When check_catalogue()
+        asks for a rebuild, the running feed is cancelled (it only touches
+        memory and its own connections) and a new one starts from the
+        current state: the market continues, with the new coins and sources.
+        """
+        assert self.state is not None
+        while True:
+            self._rebuild.clear()
+            self.feed = self.feed_factory(self.catalogue, self.state)
+            logger.info("Feed '%s' started.", self.feed.name)
+            feeding = asyncio.create_task(self._feed_into_state(self.feed), name="feed")
+            rebuild = asyncio.create_task(self._rebuild.wait(), name="rebuild")
+            try:
+                await asyncio.wait([feeding, rebuild], return_when=asyncio.FIRST_COMPLETED)
+                if feeding.done():
+                    feeding.result()  # a feed's error ends leadership loudly
+                    raise RuntimeError(f"the feed '{self.feed.name}' ended")
+            finally:
+                for task in [feeding, rebuild]:
+                    task.cancel()
+                await asyncio.gather(feeding, rebuild, return_exceptions=True)
+            self.feed_rebuilds = self.feed_rebuilds + 1
+
+    async def _feed_into_state(self, feed: MarketFeed) -> None:
         assert self.state is not None
         async for tick in feed.ticks():
             self.state.apply(tick, self.now())
@@ -263,7 +329,14 @@ class MarketEngine:
         state = self.state
         assert state is not None
         logger.info(
-            "Market (term %s): seq %s, %s batches, %s moves applied, %s unchanged, ignored: %s unknown / %s bad price / %s out of order.",
-            self.term, state.last_seq, self.batches_published, state.applied, state.unchanged,
+            "Market (term %s): seq %s, %s batches, %s moves, %s unchanged (%s re-sent); "
+            "jumps: %s held / %s confirmed / %s dropped; %s taken back by a primary's heartbeat; ignored: %s unknown / %s bad price / %s out of order / "
+            "%s future / %s fallback / %s repeat.",
+            self.term, state.last_seq, self.batches_published, state.applied, state.unchanged, state.refreshed,
+            state.jumps_held, state.jumps_confirmed, state.jumps_rejected, state.primary_regained,
             state.ignored_unknown, state.ignored_bad_price, state.ignored_old,
+            state.ignored_future, state.ignored_fallback, state.ignored_repeat,
         )
+        summary = getattr(self.feed, "summary", None)
+        if summary is not None:
+            logger.info("Feeds: %s.", summary())

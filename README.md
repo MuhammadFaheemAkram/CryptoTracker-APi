@@ -1,6 +1,6 @@
 # CryptoTracker API
 
-The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchlist, portfolio and price alerts. Async FastAPI, SQLAlchemy 2 (`AsyncSession` + asyncpg), Alembic, PostgreSQL, Redis, pytest + Hypothesis. (An exchange WebSocket feed and arq arrive in Phase 3.)
+The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchlist, portfolio and price alerts. Async FastAPI, SQLAlchemy 2 (`AsyncSession` + asyncpg), Alembic, PostgreSQL, Redis, arq, websockets, httpx, pytest + Hypothesis. Real prices from Coinbase's public WebSocket feed and CoinGecko.
 
 - Android app: `~/AndroidStudioProjects/CryptoTracker`
 - iOS app: `~/BitFuse/iOS/CryptoTracker`
@@ -8,7 +8,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 
 **Status:**
 - Phase 1 committed (`7fc0fa9`): foundation, accounts, exact money, the coin catalogue, the public market API.
-- **Phase 2 built, waiting for review:** the ingester (one leader by PostgreSQL advisory lock, a hot standby, fencing tokens), the apps' random walk on the server, the live market in Redis, `GET /v1/market/quotes`.
+- Phase 2 committed (`ea12ff3`): the ingester (one leader by PostgreSQL advisory lock, a hot standby, fencing tokens), the apps' random walk on the server, the live market in Redis, `GET /v1/market/quotes`.
+- **Phase 3 built, waiting for review:** real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -20,7 +21,7 @@ Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 Con
 Both apps were built as reactive-streams showcases (Kotlin Flow, Combine) with a **simulated ticker**: prices random-walk on the phone, from a bundled seed file. Everything a real market needs was missing: real prices, history for charts, an account to keep your portfolio, alerts when the app is closed.
 
 ### 2. The server owns the market
-ONE process on the server (the ingester's leader) owns the market, and every phone gets prices from us, never from an exchange directly. One upstream connection for all users, history kept once, alerts checked once. A second ingester waits as a hot standby: when the leader dies, it continues the market from the exact last price in about 7 ms (measured, [PHASE_2_SUMMARY.md](docs/PHASE_2_SUMMARY.md)). Until Phase 3 connects an exchange, the market is the apps' own random walk, run on the server.
+ONE process on the server (the ingester's leader) owns the market, and every phone gets prices from us, never from an exchange directly. One upstream connection for all users, history kept once, alerts checked once. A second ingester waits as a hot standby: when the leader dies, it continues the market from the exact last price in about 7 ms (measured, [PHASE_2_SUMMARY.md](docs/PHASE_2_SUMMARY.md)). The prices are real (Phase 3): Coinbase's trades for the 27 coins it lists, CoinGecko's prices for the rest and as everyone's fallback. The apps' random walk is still there as the demo market (`MARKET_FEED=simulated`).
 
 ### 3. Exact money
 Prices, amounts and totals are `NUMERIC(38, 18)` in PostgreSQL, `Decimal` in Python and **text** on the wire (`"67240.5"`). See [app/domain/money.py](app/domain/money.py).
@@ -63,7 +64,9 @@ createdb -h localhost -O cryptotracker_api_user cryptotracker_test_db
 **`.env`** (git-ignored, `chmod 600`) holds:
 - `DATABASE_URL`, `TEST_DATABASE_URL` (`postgresql+asyncpg://cryptotracker_api_user:…@localhost:5432/cryptotracker_db`);
 - `JWT_SECRET_KEY` (32+ characters);
-- `DEMO_USER_PASSWORD` (the seeded demo account).
+- `DEMO_USER_PASSWORD` (the seeded demo account);
+- `MARKET_FEED=live` for real prices (Phase 3; the default is `simulated`, the apps' random walk, which needs no internet);
+- optionally `COINGECKO_API_KEY`: CoinGecko's free Demo key, which you create yourself at coingecko.com/en/developers/dashboard. Without it the same API answers by IP with a lower limit, which our ~1.2 calls a minute stay well under.
 
 **Redis** (Phase 2) must be running (`brew services start redis`). The dev server uses database 1, the tests database 3.
 
@@ -87,7 +90,13 @@ The **ingester** (Phase 2): the process that moves the market. Run it in a secon
 .venv/bin/python -m app.ingester
 ```
 
-Without an ingester the API still works: it serves the last saved prices, and `/ready` says `"market": "stale"`. Ctrl-C (SIGTERM) stops a leader gracefully and the standby continues from its exact last prices. Faster ticks for a demo: `SIM_STEP_MS=200`.
+Without an ingester the API still works: it serves the last saved prices, and `/ready` says `"market": "stale"`. Ctrl-C (SIGTERM) stops a leader gracefully and the standby continues from its exact last prices. Faster ticks for the simulated market: `SIM_STEP_MS=200`.
+
+The **worker** (Phase 3): the catalogue from CoinGecko every 5 minutes, and which coins Coinbase trades (`coin_sources`) every 30 minutes. Both also run at start, so run it once before the first live ingester, or every coin is polled from CoinGecko until it does:
+
+```bash
+.venv/bin/python -m app.worker
+```
 
 Open http://127.0.0.1:8016/docs. The market needs nothing; for `/v1/me`, use **Authorize** with `demo@cryptotracker.app` as the username and `DEMO_USER_PASSWORD` as the password.
 
@@ -111,7 +120,11 @@ redis-cli -n 1 subscribe ct:market:batches
 .venv/bin/alembic check
 ```
 
-The tests use `TEST_DATABASE_URL` (tables built from the models, emptied after every test), Redis database 3 (emptied around every test) and a frozen clock (2026-12-13 12:00:30 UTC).
+The tests use `TEST_DATABASE_URL` (tables built from the models, emptied after every test), Redis database 3 (emptied around every test) and a frozen clock (2026-12-13 12:00:30 UTC). They never touch the internet: Coinbase is a fake WebSocket server on 127.0.0.1 plus a recording of its real feed, and CoinGecko answers with recorded responses. The one test that calls the real services runs only when asked:
+
+```bash
+LIVE_TESTS=1 .venv/bin/pytest tests/test_live_upstreams.py
+```
 
 Phase 2's measurements: CPU per tick rate (in-process, Redis database 4), and takeovers between two real ingesters (the dev database and Redis database 1: stop your own ingesters first):
 
@@ -131,13 +144,13 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–2)
+## API (Phases 1–3)
 
 | Call | Login | What |
 | --- | --- | --- |
 | `GET /v1/market/coins` | no | every listed coin by rank, each with its latest `quote` (or `null`); ETag / 304; `public, max-age=5` |
 | `GET /v1/market/coins/{id}` | no | one coin, listed or not; 404 `NOT_FOUND` |
-| `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2) |
+| `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2). Every quote has `source` and `stale` (Phase 3) |
 | `POST /v1/auth/register` | no | `{name, email, password}` → 201 (`EMAIL_TAKEN`, 10/min per IP) |
 | `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email) |
 | `POST /v1/auth/refresh` | no | `{refresh_token}` → a new pair (rotation, reuse detection) |
@@ -171,21 +184,36 @@ app/
     config.py                  settings from .env
     database.py, exceptions.py, logging.py, rate_limit.py, security.py, clock.py, db_errors.py   (ported)
   domain/
-    money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap
+    money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap,
+                               upstream amounts (Phase 3)
+  integrations/                the outside world (Phase 3)
+    http.py                    one way to build an HTTP client: User-Agent, timeout, certifi
+    rate_limit.py              a token bucket in Redis shared by every process (+ "blocked until" on 429)
+    coingecko.py               /coins/markets and /simple/price; floats parsed as Decimal
+    coinbase.py                Coinbase's product list and one product's last trade (REST)
   market/                      the live market, shared by the ingester (writes) and the API (reads)
     ticks.py                   Tick + the MarketFeed interface
     simulated_feed.py          the apps' random walk, ported from Android
-    state.py                   MarketState: the leader's latest quote per coin, conflation
+    coinbase_feed.py           Coinbase's WebSocket: subscribe, heartbeats, watchdog, backoff, gaps (Phase 3)
+    polling_feed.py            CoinGecko every 60 s, for every coin (Phase 3)
+    combined_feed.py           several feeds as one stream (Phase 3)
+    sources.py                 which Coinbase product is which coin (by the current symbol)
+    freshness.py               when a quote is stale, per source
+    state.py                   MarketState: latest quote per coin, conflation, primary/fallback,
+                               the bad-tick filter, 15 s re-sends
     snapshot.py                Redis: the snapshot, the seq, the term (fencing), the batch channel (Lua)
   ingester/                    the `ingester` process: python -m app.ingester
     leader.py                  who leads: the advisory lock, the blocked standby, the term, the watchdog
     engine.py                  what the leader does: feed -> state -> Redis (250 ms) + PostgreSQL (5 s)
-    feeds.py                   which feed to run (MARKET_FEED)
+    feeds.py                   which feeds to run (MARKET_FEED): simulated, or Coinbase + CoinGecko
     quote_store.py             the leader's PostgreSQL reads and its never-backwards upsert
     __main__.py                standby -> leader -> standby, signals
+  worker/                      the `worker` process: python -m app.worker (arq, Phase 3)
+    __init__.py                the jobs and their schedule: catalogue every 5 min, sources every 30 min
   models/
     base.py                    Base, naming convention, Money = NUMERIC(38, 18)
-    coin.py                    coins (text ids, never deleted) + quotes_latest (+ seq, received_at) + the term sequence
+    coin.py                    coins (text ids, never deleted, + market_data_at) + quotes_latest (+ seq,
+                               received_at) + coin_sources (Phase 3) + the term sequence
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
@@ -195,17 +223,24 @@ app/
     market_view.py             the API's market: catalogue every 10 s, prices from Redis, built once per batch
     market_service.py          the per-request door to it
     market_seed.py             load + check the seed, insert what's missing
+    catalogue_refresh.py       CoinGecko -> coins: renames by id, the last good data kept (Phase 3)
+    sources_refresh.py         Coinbase's products -> coin_sources; a human's "off" sticks (Phase 3)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
 scripts/
   seed_demo_data.py            the 32 coins + demo@cryptotracker.app
   measure_ingester.py          Phase 2: CPU per tick rate, takeover silence
+  measure_feed.py              Phase 3: the real market's lag, sources, CPU, CoinGecko calls
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
+  fixtures/upstream/           Coinbase's real feed (10 s) and product list, CoinGecko's answers (recorded)
   test_money.py                the money format, incl. Hypothesis over every storable amount
   test_simulated_feed.py, test_market_state.py, test_snapshot.py, test_leader.py, test_engine.py, test_market_live.py
+  test_coinbase_feed.py        the recording replayed + a fake exchange that drops, goes silent, loses trades
+  test_coingecko.py, test_catalogue_refresh.py, test_live_market.py (the engine with both fakes)
+  test_live_upstreams.py       the real services, only with LIVE_TESTS=1
   test_market_seed.py, test_market_api.py, test_contract.py
   test_auth.py, test_errors_and_health.py   (ported)
 docs/
@@ -214,11 +249,14 @@ docs/
 
 ---
 
-## The Three Processes (from Phase 2)
+## The Three Processes
 
 ```text
+   Coinbase  wss://ws-feed.exchange.coinbase.com      CoinGecko  /simple/price (every 60 s)
+        | trades + heartbeats (~50 a second)              | every coin, one call
+        v                                                 v
         ingester A (LEADER, term 53)                 ingester B (STANDBY)
-        feed -> MarketState                          blocked in pg_advisory_lock(K)
+        CoinbaseFeed + PollingFeed -> MarketState    blocked in pg_advisory_lock(K)
           |  every 250 ms: what moved                (woken by PostgreSQL when A's
           v                                           connection ends)
    Redis  ct:market:quotes (hash) + seq + term + heartbeat
@@ -228,6 +266,10 @@ docs/
    PostgreSQL quotes_latest (the durable copy)
 
         api ×N:  catalogue (PostgreSQL, every 10 s) + prices (Redis, per request)
+
+        worker:  CoinGecko /coins/markets -> coins            (every 5 min)
+                 Coinbase /products       -> coin_sources     (every 30 min, and after a rename)
+                 the leader re-reads both every 60 s and rebuilds its feeds if they changed
 ```
 
 ---
@@ -281,6 +323,19 @@ Measured (dev server, a client on the same Mac, warm):
 - **Redis is a copy.** With Redis down, the leader keeps the market in memory and PostgreSQL, and the API serves PostgreSQL's prices. `/ready` reports Redis and the market but only fails for PostgreSQL.
 - **A graceful stop never cancels a statement:** the loops finish their current write, then the leader sends its last batch and save, and unlocks.
 
+**Phase 3: real market data**
+- **Coinbase Exchange's feed, not Advanced Trade's.** It has per-product sequence numbers, `open_24h`, trade ids and a per-product heartbeat with `last_trade_id`: everything the out-of-order, missed-trade and quiet-coin rules need. Advanced Trade gives a ready-made 24 h percentage but per-connection sequences and no trade ids. Both are public, with no account.
+- **CoinGecko for every coin, not only the 6 Coinbase lacks.** It's the same single call, and it makes CoinGecko everyone's fallback for free.
+- **Sources matched by the CURRENT symbol**, recomputed by the worker, with `enabled = false` as a human override that sticks. Ids never change.
+- **Repeats and 15 s re-sends**, so `stale` means "we don't know", never "nobody traded".
+- **A bad-tick filter with confirmation**, protecting only fresh prices: a real crash shows after one more tick, a fat finger never shows.
+- **Floats parsed as Decimal at the boundary** (`parse_float=Decimal`), polled prices at 8 significant digits.
+- **The CoinGecko budget in Redis**, shared by every process and failing open; a 429 blocks everyone.
+- **Real beats pretend:** a Coinbase or CoinGecko price always replaces a `seed` or `simulated` one, whatever the times, because a pretend price's time says when we wrote it, not when the market was there.
+- **Close timeouts are short (1 s):** a dead exchange never answers our close frame, and the library's 10 s default would hold up every reconnect.
+- **Feeds rebuilt in place** when coins or sources change: the worker's changes go live within a minute, with no restart and no leadership change.
+- **arq for the worker**, as planned: the same Redis, unique cron runs, room for Phase 5–7's jobs.
+
 ---
 
 ## Exercises
@@ -308,3 +363,16 @@ Measured (dev server, a client on the same Mac, warm):
 18. In `app/market/simulated_feed.py`, set `REVERSION = 0` and run `tests/test_simulated_feed.py`. Then start an ingester with `SIM_STEP_MS=20` and watch Tether. What did Android see on screen before this constant existed?
 19. In `MarketEngine.run`, cancel all four tasks on stop (the old code) and run `tests/test_engine.py -k graceful_stop_during`. Read the error: why can't SQLAlchemy use the connection any more?
 20. Run `python -m scripts.measure_ingester failover`. Why is a graceful handover (SIGTERM) slower than a crash (`kill -9`)?
+
+**Phase 3**
+
+21. With `MARKET_FEED=live`, watch `redis-cli -n 1 subscribe ct:market:batches` for a minute. Which coins appear most often, and which only every ~15 s? Why do the quiet ones appear at all?
+22. Turn off Wi-Fi for 90 seconds while the ingester runs. Read its log: when does the watchdog fire, how do the reconnect delays grow, and when does `"source"` change to `coingecko`? Turn Wi-Fi back on: what takes Bitcoin back?
+23. In `tests/test_coinbase_feed.py`, change the fake exchange's `silent` script to send a heartbeat every 0.1 s. Why does the watchdog test now fail, and what does that tell you about what the watchdog really checks?
+24. `UPDATE coin_sources SET enabled = false WHERE coin_id = 'ethereum' AND venue = 'coinbase';` Within a minute, what does the leader log, and where does Ethereum's price come from? Run the worker again: does it turn the row back on?
+25. Set Render's symbol back: `UPDATE coins SET symbol = 'RNDR' WHERE id = 'render-token';` Start the worker. Follow Render through the catalogue refresh, the sources refresh and the leader's rebuild.
+26. In a Python shell, compare `json.loads('{"p": 3.210821887336593e-06}')` with `json.loads(..., parse_float=Decimal)`. Then multiply each by 10,000,000 SHIB. Which one would you put in a portfolio?
+27. Call CoinGecko three times quickly with `COINGECKO_CALLS_PER_MINUTE=2` (in a shell, with `make_coingecko_client`). What does the third call raise, and how long does it say to wait? Start a second shell: is its budget separate?
+28. In `app/market/state.py`, change `JUMP_FLOOR` to `0.001` (0.1 %) and run `tests/test_market_state.py`. Which tests fail? What would a 0.1 % floor do to Bitcoin's price on a busy day, and why does a seed price from yesterday never trip the filter at all?
+29. Look at `matic-network` in `coins` (`rank`, `market_data_at`) and in `/v1/market/coins/matic-network` (`stale`). Would you delist it, and what would the apps show for a user who holds MATIC?
+30. Run `python -m scripts.measure_feed --seconds 60`. Where does the lag between Coinbase's trade and a subscriber come from, and how much of it is our 250 ms batching?

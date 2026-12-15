@@ -39,8 +39,12 @@ from app.schemas.common import CamelModel, DecimalText, UtcDateTime
 class QuoteResponse(CamelModel):
     price: DecimalText
     change_24h_pct: float = Field(description="Percent, not a fraction: 2.41 means +2.41 %. A number (for display).")
-    source: str = Field(description="Where the price came from: `seed` (Phase 1), later `simulated` / `coinbase` / `coingecko`.")
+    source: str = Field(description="Where the price came from: `coinbase` (live trades), `coingecko` (polled every 60 s), `simulated` (the demo market) or `seed`. Treat unknown values as \"some source\".")
     updated_at: UtcDateTime = Field(description="When this price was true.")
+    stale: bool = Field(
+        default=False,
+        description="True when the price is older than its source should allow (60 s for live trades, 180 s for polled prices): show it as old, not as live.",
+    )
 
 
 class CoinResponse(CamelModel):

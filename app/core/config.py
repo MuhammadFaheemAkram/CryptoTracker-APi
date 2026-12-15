@@ -8,7 +8,9 @@ environment (dev, test, production) live here, never hard-coded in the code.
 
 from pathlib import Path
 
-from pydantic import Field
+from typing import Literal
+
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # app/core/config.py -> go up 3 levels to reach the project root.
@@ -19,7 +21,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.2.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.3.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -89,9 +91,13 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/1"
 
     # --- The ingester (Phase 2): python -m app.ingester -----------------------
-    # Which MarketFeed the leader runs. Phase 2 has one: "simulated" (the
-    # apps' random walk). Phase 3 adds "coinbase".
-    market_feed: str = "simulated"
+    # Which market the leader runs:
+    #   "simulated"  the apps' random walk (Phase 2): offline, reproducible,
+    #                the tests' default
+    #   "live"       real prices (Phase 3): Coinbase's WebSocket for every coin
+    #                it lists, CoinGecko polled for the rest (and as the
+    #                fallback for all of them)
+    market_feed: Literal["simulated", "live"] = "simulated"
     # The simulated market moves every coin once per step (the apps' tick).
     # 1000 = the apps' "standard" speed; the measurements use 5-10.
     sim_step_ms: int = Field(default=1000, ge=5, le=60_000)
@@ -111,6 +117,53 @@ class Settings(BaseSettings):
     lock_check_seconds: float = Field(default=1, ge=0.1, le=60)
     # /ready says "live" while the last heartbeat is at most this old.
     market_live_seconds: float = Field(default=5, ge=1, le=300)
+    # How often the leader re-reads the catalogue and coin_sources: a coin
+    # the worker listed, or a source it found (a rename), joins the live
+    # market within this time, without restarting anything.
+    catalogue_check_seconds: float = Field(default=60, ge=1, le=3600)
+
+    # --- Real market data (Phase 3) -------------------------------------------
+    # Every outgoing HTTP request says who we are (Coinbase refuses requests
+    # without a User-Agent). A product name, never a person's details.
+    http_user_agent: str = "cryptotracker-api/0.3"
+
+    # Coinbase Exchange's PUBLIC market data: no account, no key.
+    coinbase_ws_url: str = "wss://ws-feed.exchange.coinbase.com"
+    coinbase_rest_url: str = "https://api.exchange.coinbase.com"
+    # Coinbase sends a heartbeat per product every second. A connection that
+    # says NOTHING for this long is dead even if TCP hasn't noticed (a
+    # half-open socket can look "connected" for minutes): close, reconnect.
+    coinbase_silence_seconds: float = Field(default=5, ge=0.05, le=120)
+    # Reconnect backoff: random between 0 and min(max, min * 2^attempt)
+    # ("full jitter"), so a thousand servers that lost Coinbase at the same
+    # moment don't all come back at the same moment.
+    reconnect_min_seconds: float = Field(default=0.5, ge=0.001, le=60)
+    reconnect_max_seconds: float = Field(default=30, ge=0.01, le=600)
+
+    # CoinGecko: the catalogue (every 5 min) and the polled prices (every
+    # 60 s). The free "Demo" key is optional: without it the same public API
+    # answers by IP, with a lower limit. You create the key yourself
+    # (coingecko.com/en/developers/dashboard) and put it in .env, never in git.
+    coingecko_base_url: str = "https://api.coingecko.com/api/v3"
+    coingecko_api_key: SecretStr | None = None
+    # Our budget, shared by EVERY process that calls CoinGecko (a token
+    # bucket in Redis): the limit is per key / per IP, not per process. Our
+    # own schedule needs ~1.2 calls a minute; this is the guard against a
+    # bug or a retry loop, well under the Demo plan's 100 (and keyless use).
+    coingecko_calls_per_minute: int = Field(default=10, ge=1, le=500)
+    # How often the poller asks CoinGecko for every coin's price (one call).
+    # CoinGecko itself caches these answers for 60 s, so asking more often
+    # would only return the same numbers.
+    poll_interval_seconds: float = Field(default=60, ge=0.05, le=3600)
+    # The catalogue refresh (worker, cron): every N minutes.
+    catalogue_refresh_minutes: int = Field(default=5, ge=1, le=60)
+
+    # A quote is STALE (the API says so) when it is older than this, by
+    # source. Coinbase confirms every price every second (heartbeats), so 60 s
+    # without news means the feed is broken; CoinGecko's own data is up to
+    # ~60 s old and we ask every 60 s, so its quotes get 180 s.
+    quote_stale_seconds: float = Field(default=60, ge=1, le=86_400)
+    polled_quote_stale_seconds: float = Field(default=180, ge=1, le=86_400)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

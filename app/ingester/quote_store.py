@@ -2,7 +2,8 @@
 The leader's PostgreSQL side: what it reads when it starts leading, and the
 durable copy of the market it writes every few seconds.
 
-    load_catalogue()   the listed coins and their 7-day sparklines
+    load_catalogue()   the listed coins, their 7-day sparklines and their
+                       enabled price sources (coin_sources, Phase 3)
     load_quotes()      quotes_latest + the highest seq in it
     save_quotes()      one INSERT ... ON CONFLICT DO UPDATE for every moved coin
 
@@ -26,22 +27,52 @@ zombie leader's last write, can't put an older price back.
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.ingester.leader import LeaderLock
+from app.market.freshness import PRETEND_SOURCES
 from app.market.state import LiveQuote
-from app.models import Coin, LatestQuote
+from app.models import Coin, CoinSource, LatestQuote
+
+
+@dataclass(frozen=True)
+class SourceRef:
+    venue: str  # "coinbase" / "coingecko"
+    product_id: str  # "BTC-USD" / "bitcoin"
+    priority: int  # 1 = preferred
 
 
 @dataclass(frozen=True)
 class CatalogueCoin:
     coin_id: str
     sparkline_7d: list[float]
+    sources: tuple[SourceRef, ...] = ()  # enabled ones, best first; () = none known yet
+
+
+def catalogue_fingerprint(catalogue: list[CatalogueCoin]) -> tuple:
+    """
+    What the FEEDS depend on: which coins, and where each one's price comes
+    from. Not the sparkline: the worker refreshes it every 5 minutes, and
+    rebuilding every feed for that would reconnect to Coinbase for nothing.
+    """
+    parts = []
+    for coin in catalogue:
+        parts.append((coin.coin_id, coin.sources))
+    return tuple(parts)
 
 
 async def load_catalogue(lock: LeaderLock) -> list[CatalogueCoin]:
-    """The coins the market follows: the LISTED ones, by rank."""
+    """The coins the market follows (the LISTED ones, by rank), with their enabled sources."""
+    sources: dict[str, list[SourceRef]] = {}
+    source_rows = await lock.fetch_all(
+        select(CoinSource.coin_id, CoinSource.venue, CoinSource.product_id, CoinSource.priority)
+        .where(CoinSource.enabled.is_(True))
+        .order_by(CoinSource.coin_id, CoinSource.priority, CoinSource.venue)
+    )
+    for coin_id, venue, product_id, priority in source_rows:
+        sources.setdefault(coin_id, []).append(SourceRef(venue, product_id, priority))
+
     statement = (
         select(Coin.id, Coin.sparkline_7d)
         .where(Coin.is_listed.is_(True))
@@ -49,7 +80,13 @@ async def load_catalogue(lock: LeaderLock) -> list[CatalogueCoin]:
     )
     coins = []
     for coin_id, sparkline in await lock.fetch_all(statement):
-        coins.append(CatalogueCoin(coin_id=coin_id, sparkline_7d=list(sparkline or [])))
+        coins.append(
+            CatalogueCoin(
+                coin_id=coin_id,
+                sparkline_7d=list(sparkline or []),
+                sources=tuple(sources.get(coin_id, [])),
+            )
+        )
     return coins
 
 
@@ -114,6 +151,12 @@ async def save_quotes(lock: LeaderLock, quotes: list[LiveQuote], seq: int) -> No
             "received_at": statement.excluded.received_at,
             "seq": statement.excluded.seq,
         },
-        where=LatestQuote.quoted_at <= statement.excluded.quoted_at,
+        # Never back in time, except that a real price replaces a pretend
+        # one (seed, simulated) whatever the times: the same rule as
+        # MarketState (app/market/freshness.py).
+        where=or_(
+            LatestQuote.quoted_at <= statement.excluded.quoted_at,
+            and_(LatestQuote.source.in_(PRETEND_SOURCES), statement.excluded.source.not_in(PRETEND_SOURCES)),
+        ),
     )
     await lock.execute(statement)

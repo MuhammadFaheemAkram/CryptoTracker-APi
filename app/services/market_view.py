@@ -31,6 +31,13 @@ quotes_latest (the ingester saves it every 5 s). So the list is complete:
 After a Redis failure we don't try it again for REDIS_RETRY_SECONDS: a Redis
 that hangs would otherwise cost every request its full timeout.
 
+STALE (Phase 3)
+Every quote says `"stale": true|false` (app/market/freshness.py). Staleness
+changes with TIME, not only with a new batch: a coin can turn stale while
+nothing else moves. So a document also remembers `fresh_until`, the moment
+its first fresh quote would turn stale, and is rebuilt after it even if the
+seq hasn't changed.
+
 ONE PER PROCESS
 `market_view` below is a module-level singleton, like FlagKit's snapshot
 cache: every request on this process shares it. It's only ever a COPY: a
@@ -45,13 +52,16 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import clock
 from app.core.config import settings
 from app.core.redis_client import get_redis
+from app.market.freshness import stale_after_seconds
 from app.market.snapshot import Snapshot, read_seq, read_snapshot
 from app.models import Coin, LatestQuote
 from app.schemas import CoinResponse, QuoteResponse
@@ -87,6 +97,12 @@ class Document:
     body: bytes
     gzip_body: bytes
     etag: str
+    fresh_until: datetime | None = None  # when a fresh quote in it turns stale (None: never)
+
+    def still_valid(self, key: tuple, now: datetime) -> bool:
+        if key != self.key:
+            return False
+        return self.fresh_until is None or now <= self.fresh_until
 
     @property
     def gzip_etag(self) -> str:
@@ -98,10 +114,31 @@ class Document:
         return self.etag[:-1] + '-gzip"'
 
 
-def make_document(key: tuple, prefix: str, body: bytes) -> Document:
+def make_document(key: tuple, prefix: str, body: bytes, fresh_until: datetime | None = None) -> Document:
     # mtime=0: gzip writes a timestamp into its header; with a fixed one the
     # same JSON always gives the same gzip bytes, on every process.
-    return Document(key, body, gzip.compress(body, compresslevel=6, mtime=0), document_etag(prefix, body))
+    return Document(key, body, gzip.compress(body, compresslevel=6, mtime=0), document_etag(prefix, body), fresh_until)
+
+
+def with_staleness(quote: dict, now: datetime) -> tuple[dict, datetime | None]:
+    """
+    A wire quote + its "stale" flag, and the moment it WILL turn stale
+    (None when it already is).
+    """
+    limit = datetime.fromisoformat(quote["updatedAt"]) + timedelta(seconds=stale_after_seconds(quote["source"]))
+    result = dict(quote)
+    result["stale"] = now > limit
+    if result["stale"]:
+        return result, None
+    return result, limit
+
+
+def earliest(first: datetime | None, second: datetime | None) -> datetime | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return min(first, second)
 
 
 def document_etag(prefix: str, body: bytes) -> str:
@@ -190,7 +227,7 @@ class MarketView:
                     change_24h_pct=quote.change_24h_pct,
                     source=quote.source,
                     updated_at=quote.quoted_at,
-                ).model_dump(mode="json", by_alias=True)
+                ).model_dump(mode="json", by_alias=True, exclude={"stale"})  # added per request: it changes with time
                 if quote.seq > saved_seq:
                     saved_seq = quote.seq
         version = self._next_version
@@ -233,19 +270,25 @@ class MarketView:
         return catalogue.saved_quotes.get(coin_id)
 
     async def coins_document(self, db: AsyncSession) -> Document:
-        """GET /v1/market/coins, built at most once per (catalogue, seq)."""
+        """GET /v1/market/coins, built at most once per (catalogue, seq) and staleness change."""
         catalogue = await self.catalogue(db)
         live = await self.live()
         key = (catalogue.version, live.seq if live is not None else None)
+        now = clock.utc_now()
         cached = self._documents.get("coins")
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.still_valid(key, now):
             return cached
         coins = []
+        fresh_until = None
         for coin_id in catalogue.listed:
             coin = dict(catalogue.coins[coin_id])
-            coin["quote"] = self.quote_for(coin_id, catalogue, live)
+            quote = self.quote_for(coin_id, catalogue, live)
+            if quote is not None:
+                quote, turns_stale = with_staleness(quote, now)
+                fresh_until = earliest(fresh_until, turns_stale)
+            coin["quote"] = quote
             coins.append(coin)
-        document = make_document(key, "mk", to_bytes({"currency": MARKET_CURRENCY, "coins": coins}))
+        document = make_document(key, "mk", to_bytes({"currency": MARKET_CURRENCY, "coins": coins}), fresh_until)
         self._documents["coins"] = document
         return document
 
@@ -254,18 +297,22 @@ class MarketView:
         catalogue = await self.catalogue(db)
         live = await self.live()
         key = (catalogue.version, live.seq if live is not None else None)
+        now = clock.utc_now()
         cached = self._documents.get("quotes")
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.still_valid(key, now):
             return cached
         quotes = []
+        fresh_until = None
         for coin_id in catalogue.listed:
             quote = self.quote_for(coin_id, catalogue, live)
             if quote is not None:
+                quote, turns_stale = with_staleness(quote, now)
+                fresh_until = earliest(fresh_until, turns_stale)
                 quotes.append({"coinId": coin_id, **quote})
         seq = catalogue.saved_seq
         if live is not None:
             seq = live.seq
-        document = make_document(key, "mq", to_bytes({"currency": MARKET_CURRENCY, "seq": seq, "quotes": quotes}))
+        document = make_document(key, "mq", to_bytes({"currency": MARKET_CURRENCY, "seq": seq, "quotes": quotes}), fresh_until)
         self._documents["quotes"] = document
         return document
 
@@ -276,7 +323,10 @@ class MarketView:
         if coin_json is None:
             return None
         coin = dict(coin_json)
-        coin["quote"] = self.quote_for(coin_id, catalogue, await self.live())
+        quote = self.quote_for(coin_id, catalogue, await self.live())
+        if quote is not None:
+            quote, _ = with_staleness(quote, clock.utc_now())
+        coin["quote"] = quote
         return {"currency": MARKET_CURRENCY, "coin": coin}
 
 

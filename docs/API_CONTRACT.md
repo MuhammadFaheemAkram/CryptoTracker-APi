@@ -2,7 +2,11 @@
 
 What the Android and iOS apps can rely on. Fields may be **added** at any time; existing ones are never renamed, retyped or removed within `/v1`. Example bodies live in [`tests/fixtures/contract/`](../tests/fixtures/contract/), and `tests/test_contract.py` keeps them identical to what the server really sends.
 
-Version: **v1, Phase 2** (2026-12-14). Phase 2 added `GET /v1/market/quotes` and live prices (`source: simulated`); nothing existing changed.
+Version: **v1, Phase 3** (2026-12-14).
+- Phase 2 added `GET /v1/market/quotes` and live prices (`source: simulated`).
+- Phase 3 added real prices (`source: coinbase` / `coingecko`) and `quote.stale`.
+
+Nothing existing changed.
 
 ---
 
@@ -60,7 +64,8 @@ Every listed coin, by market-cap rank (coins without a rank last; ties by id). F
         "price": "67240.5",
         "change24hPct": 2.41,
         "source": "seed",
-        "updatedAt": "2026-12-13T12:00:30.000Z"
+        "updatedAt": "2026-12-13T12:00:30.000Z",
+        "stale": false
       }
     }
   ]
@@ -79,8 +84,9 @@ Every listed coin, by market-cap rank (coins without a rank last; ties by id). F
 | `quote` | object or null | null = no price yet. |
 | `quote.price` | money text | Always above 0. |
 | `quote.change24hPct` | number | Percent: `2.41` = +2.41 %. |
-| `quote.source` | text | `simulated` (the server's market, from Phase 2), `seed` (a coin that hasn't moved since the database was seeded); later `coinbase`, `coingecko`. Treat unknown values as "some source". |
-| `quote.updatedAt` | time | When the price was true, not when it was sent. A price that is minutes old means the market is paused (no ingester), not that the coin is flat. |
+| `quote.source` | text | `coinbase` (a live trade, or Coinbase confirming no trade since), `coingecko` (polled every 60 s: coins Coinbase doesn't trade, and everyone's fallback), `simulated` (the demo market), `seed` (never moved since the database was seeded). Treat unknown values as "some source". |
+| `quote.updatedAt` | time | When the price was true, not when it was sent. A quiet coin's time still moves: Coinbase confirms "no trade since" every second, and the server re-sends such a price at least every 15 s. |
+| `quote.stale` | bool | `true` when the price is older than its source allows: 60 s for `coinbase` (and others), 180 s for `coingecko`. Show it as old (grey it out, "as of 12:04"), never as live. The server decides with its own clock, so a phone with a wrong clock still gets it right. Phase 3. |
 
 Headers:
 - `ETag: "mk-…"`: send it back as `If-None-Match` to get `304 Not Modified` with no body.
@@ -97,8 +103,8 @@ The live market, prices only: every listed coin's latest quote, in rank order. F
   "currency": "USD",
   "seq": 1042,
   "quotes": [
-    {"coinId": "bitcoin", "price": "67301.42", "change24hPct": 2.5, "source": "simulated", "updatedAt": "2026-12-13T12:00:31.250Z"},
-    {"coinId": "ethereum", "price": "3512.18", "change24hPct": -1.24, "source": "seed", "updatedAt": "2026-12-13T12:00:30.000Z"}
+    {"coinId": "bitcoin", "price": "67301.42", "change24hPct": 2.5, "source": "simulated", "updatedAt": "2026-12-13T12:00:31.250Z", "stale": false},
+    {"coinId": "ethereum", "price": "3512.18", "change24hPct": -1.24, "source": "seed", "updatedAt": "2026-12-13T12:00:30.000Z", "stale": false}
   ]
 }
 ```
@@ -138,3 +144,5 @@ Token fields are snake_case (the OAuth2 standard names them). Access tokens last
 - Decode money with an exact type: `BigDecimal(text)` / `Decimal(string: text)`. Android's domain keeps `Double` for drawing; convert there, not in the DTO.
 - Test the DTOs against all five fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
 - The apps' existing seed DTOs are snake_case and flat (`current_price`); the server's are camelCase with a nested `quote`. New DTOs, same mappers' job: `toCoin()` and `toQuote()`.
+- `stale` (Phase 3): decode it with a default of `false`, so older fixtures still decode, and show a stale price as old rather than live.
+- Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

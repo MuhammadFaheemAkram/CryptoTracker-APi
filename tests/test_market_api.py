@@ -59,6 +59,7 @@ async def test_one_coin_has_the_shape_the_apps_will_decode(client, market):
             "change24hPct": 2.41,
             "source": "seed",
             "updatedAt": "2026-12-13T12:00:30.000Z",
+            "stale": False,
         },
     }
     assert len(bitcoin["sparkline7d"]) == 24
@@ -196,11 +197,21 @@ async def test_a_price_change_changes_the_etag(client, market, frozen_clock):
     assert after.headers["ETag"] != before
 
 
-async def test_the_same_market_gives_the_same_etag_whatever_time_it_is(client, market, frozen_clock):
-    """Nothing in the body depends on the moment of the request."""
-    first = (await client.get(COINS)).headers["ETag"]
+async def test_the_etag_changes_with_time_only_when_a_quote_turns_stale(client, market, frozen_clock):
+    """
+    Phase 3: `stale` depends on the time. The seed's quotes are dated 12:00:30
+    (stale after 60 s). Before that the body is identical (same ETag); after
+    it every quote says stale (a new ETag), and then it stays the same again.
+    """
+    first = await client.get(COINS)
+    frozen_clock.set("2026-12-13T12:01:29Z")
+    assert (await client.get(COINS)).headers["ETag"] == first.headers["ETag"]
+    frozen_clock.set("2026-12-13T12:01:31Z")
+    later = await client.get(COINS)
+    assert later.headers["ETag"] != first.headers["ETag"]
+    assert all(coin["quote"]["stale"] for coin in later.json()["coins"])
     frozen_clock.set("2026-12-14T08:00:00Z")
-    assert (await client.get(COINS)).headers["ETag"] == first
+    assert (await client.get(COINS)).headers["ETag"] == later.headers["ETag"]
 
 
 async def test_quote_times_are_utc_with_milliseconds(client, market):

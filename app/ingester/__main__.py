@@ -29,7 +29,7 @@ from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.redis_client import make_redis
 from app.ingester.engine import MarketEngine
-from app.ingester.feeds import build_feed
+from app.ingester.feeds import LiveClients, make_feed_factory, open_live_clients, primary_sources_for_settings
 from app.ingester.leader import LeaderLock, LeadershipLost
 from app.market.snapshot import FencedError
 
@@ -42,6 +42,10 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
     """Standby -> leader -> standby ... until `stop` is set. (The tests pass the test database.)"""
     lock = LeaderLock(database_url or settings.database_url, wait_seconds=settings.lock_wait_seconds)
     redis = make_redis(timeout_seconds=REDIS_TIMEOUT_SECONDS)
+    live: LiveClients | None = None
+    if settings.market_feed == "live":
+        live = open_live_clients(redis)
+    feed_factory = make_feed_factory(live)
     try:
         while not stop.is_set():
             # Wait for the lock OR the stop signal, whichever comes first.
@@ -57,10 +61,12 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
             engine = MarketEngine(
                 lock,
                 redis,
-                feed_factory=build_feed,
+                feed_factory=feed_factory,
                 publish_interval_seconds=settings.publish_interval_ms / 1000,
                 persist_interval_seconds=settings.persist_interval_seconds,
                 check_interval_seconds=settings.lock_check_seconds,
+                primary_sources=primary_sources_for_settings,
+                catalogue_check_seconds=settings.catalogue_check_seconds,
             )
             try:
                 await engine.run(stop)
@@ -70,6 +76,8 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                 await lock.release()
     finally:
         await lock.close()
+        if live is not None:
+            await live.aclose()
         await redis.aclose()
         logger.info("Ingester stopped.")
 

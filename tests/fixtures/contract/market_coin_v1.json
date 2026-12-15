@@ -40,7 +40,8 @@
       "price": "67240.5",
       "change24hPct": 2.41,
       "source": "seed",
-      "updatedAt": "2026-12-13T12:00:30.000Z"
+      "updatedAt": "2026-12-13T12:00:30.000Z",
+      "stale": false
     }
   }
 }

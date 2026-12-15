@@ -23,7 +23,7 @@
   109 tests (incl. Hypothesis over every storable amount); mutation check 15/16 (the survivor is equivalent). See [PHASE_1_SUMMARY.md](PHASE_1_SUMMARY.md).
   - **Changed in Phase 1:** auth and account routes are `/v1/auth/…` and `/v1/me` (the sketch below had no prefix); the coin column is `is_listed` (delisted coins stay findable by id); the quote is nested in each coin.
 - Phase 1 **committed** (`7fc0fa9`, 2026-12-14).
-- **Phase 2 built** (2026-12-14), waiting for review:
+- **Phase 2 built** (2026-12-14), committed as `ea12ff3`:
   - `python -m app.ingester`: leader by advisory lock (the standby blocks in PostgreSQL), terms from `ingester_term_seq` as fencing tokens, a `pg_locks` watchdog;
   - `SimulatedFeed` (Android's walk);
   - batches every 250 ms through one Lua script (snapshot + seq + heartbeat + publish), saves every 5 s that never go backwards;
@@ -32,6 +32,14 @@
 
   174 tests, mutation check 29/29. Measured: 1,000 ticks/s = 4.7 % of a core; takeover after `kill -9` = 57 ms of silence (normal 50 ms), seq consecutive and prices continuous. Found: iOS's 0.0001 price floor (SHIB +315 % on its first tick), and a graceful-stop crash (fixed). See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
   - **Changed in Phase 2:** `quotes_latest` has `quoted_at` (the sketch's `exchange_time`), `received_at` and `seq`. The seq numbers market BATCHES, not single ticks. Gzip arrived here (Phase 1 had left it for the prepared snapshot).
+- **Phase 3 built** (2026-12-14), waiting for review:
+  - `CoinbaseFeed` (Coinbase Exchange's public WebSocket): subscribe, per-product heartbeats as "repeat" ticks, a 5 s silence watchdog, full-jitter backoff, sequence order, missed trades refetched over REST;
+  - `PollingFeed` (CoinGecko `/simple/price` every 60 s for EVERY coin), merged with `CombinedFeed`; `coin_sources` from Coinbase's product list (26 of 32 coins, 27 after Render's rename), the rest polled;
+  - `MarketState`: primary/fallback (CoinGecko takes over after 60 s, Coinbase takes back), the bad-tick filter with confirmation, re-sends every 15 s; `stale` on every quote (60 s, 180 s for polled);
+  - `python -m app.worker` (arq): the catalogue from CoinGecko every 5 min (renames by id, nulls keep the last good value, a shared Redis token bucket, 429 + Retry-After), sources every 30 min; the leader rebuilds its feeds within 60 s of a change.
+
+  231 tests (+ 3 opt-in live), mutation check 64/64. Measured live: trade → subscriber p50 225 ms / p99 887 ms, ingester 1.9 % of a core, 72 CoinGecko calls an hour. The live check found three bugs (fixed): a pretend price refusing the real one, a 10 s close wait on dead connections, quiet coins stuck on the fallback. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
+  - **Changed in Phase 3:** Coinbase *Exchange* (`ws-feed.exchange.coinbase.com`), not Advanced Trade: it has per-product sequences, trade ids and `last_trade_id` heartbeats. CoinGecko polls every coin, not only the unmapped ones (one call either way), so it's everyone's fallback. Sources are refreshed every 30 min, not with the catalogue. A `stale` field was added to quotes (the sketch had age only).
 
 ---
 
