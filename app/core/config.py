@@ -6,6 +6,7 @@ Android analogy: BuildConfig / local.properties. Values that change per
 environment (dev, test, production) live here, never hard-coded in the code.
 """
 
+from datetime import date
 from pathlib import Path
 
 from typing import Literal
@@ -21,7 +22,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.5.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.6.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -224,6 +225,21 @@ class Settings(BaseSettings):
     # Cache-Control max-age of a chart, at most (Redis keeps it until the
     # next candle closes; a phone revalidates with its ETag after this).
     chart_max_age_seconds: int = Field(default=60, ge=0, le=3600)
+
+    # --- Your data (Phase 6A) ---
+    # Coins in one watchlist, at most (the catalogue has 32 today; a limit
+    # keeps one account from growing a list without end).
+    watchlist_max_items: int = Field(default=200, ge=1, le=10_000)
+    # FX: the ECB's reference rates through Frankfurter (free, no key). The
+    # worker asks every hour for the days it doesn't have yet.
+    fx_base_url: str = "https://api.frankfurter.dev/v1"
+    # The first run loads history from here: Bitcoin's first trades were in
+    # July 2010, so no transaction (Phase 6B) can be older.
+    fx_history_start: date = date(2010, 7, 1)
+    # The newest rate is "stale" after this many days: Friday's rate is
+    # normal on Monday morning (3 days), a 4-day Easter weekend is too; more
+    # means the worker can't reach the source.
+    fx_stale_days: int = Field(default=5, ge=1, le=30)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

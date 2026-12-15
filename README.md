@@ -11,7 +11,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 2 committed (`ea12ff3`): the ingester (one leader by PostgreSQL advisory lock, a hot standby, fencing tokens), the apps' random walk on the server, the live market in Redis, `GET /v1/market/quotes`.
 - Phase 3 committed (`088199b`): real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
 - Phase 4 committed (`38867b8`): the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
-- **Phase 5 built, waiting for review:** candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
+- Phase 5 committed (`ba2d520`): candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
+- **Phase 6A built, waiting for review:** your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`). Phase 6B (the portfolio ledger) is next.
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -103,6 +104,12 @@ The **worker** (Phase 3): the catalogue from CoinGecko every 5 minutes, and whic
 
 Open http://127.0.0.1:8016/docs. The market needs nothing; for `/v1/me`, use **Authorize** with `demo@cryptotracker.app` as the username and `DEMO_USER_PASSWORD` as the password.
 
+The worker also loads the ECB's exchange rates (Phase 6A): the first run fetches everything since 2010 in one call, then it checks hourly. The rates in force today:
+
+```bash
+curl -s "http://127.0.0.1:8016/v1/fx"
+```
+
 A chart (Phase 5): the last hour of minutes, then a year of days:
 
 ```bash
@@ -167,7 +174,7 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–5)
+## API (Phases 1–6A)
 
 | Call | Login | What |
 | --- | --- | --- |
@@ -175,12 +182,18 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 | `GET /v1/market/coins/{id}` | no | one coin, listed or not; 404 `NOT_FOUND` |
 | `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2). Every quote has `source` and `stale` (Phase 3) |
 | `GET /v1/market/coins/{id}/chart?range=` | no | history (Phase 5): `LIVE` (last hour, 1 min), `1D` (5 min), `7D` (1 h), `1M` (4 h), `1Y` (1 day), `ALL`; closed buckets only, ≤ 366 points, `nextUpdateAt`; ETag / 304, `max-age` ≤ 60 |
+| `GET /v1/fx[?date=YYYY-MM-DD]` | no | the ECB's rates in force that day (Phase 6A): `{"USD": "1", "EUR": "0.93171", …}`, `stale`; ETag / 304, `max-age` 1 h |
 | `GET /v1/ws` (WebSocket) | no | the live stream (Phase 4): `subscribe {coins, throttleMs}` → `snapshot`, then `quotes` at the phone's pace; [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) |
 | `POST /v1/auth/register` | no | `{name, email, password}` → 201 (`EMAIL_TAKEN`, 10/min per IP) |
 | `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email) |
 | `POST /v1/auth/refresh` | no | `{refresh_token}` → a new pair (rotation, reuse detection) |
 | `POST /v1/auth/logout` | no | `{refresh_token}` → 204 |
 | `GET /v1/me` · `PATCH /v1/me` | yes | your account; change your name |
+| `GET /v1/me/watchlist` | yes | your coins in your order (Phase 6A); every change below answers with this list |
+| `PUT /v1/me/watchlist/{id}` · `DELETE …/{id}` | yes | star (201 new / 200 already; `{"position": "TOP"}` optional) · unstar (200 always); `WATCHLIST_FULL` at 200 |
+| `POST /v1/me/watchlist/{id}/move` | yes | `{"afterCoinId": "ethereum" \| null}`; `NOT_IN_WATCHLIST` |
+| `POST /v1/me/watchlist/import` | yes | the phone's local stars at first sign-in; idempotent; `imported`, `alreadyThere`, `skipped` |
+| `GET /v1/me/settings` · `PATCH …` | yes | `{currency: USD/EUR/GBP/JPY, appearance: SYSTEM/LIGHT/DARK}`; send only what changed |
 | `GET /health` · `GET /ready` | no | liveness / readiness (503 only when PostgreSQL is down); `redis` and `market` (`live` / `stale` / `unknown`) shown |
 
 Full shapes, rules and example bodies: [docs/API_CONTRACT.md](docs/API_CONTRACT.md).
@@ -195,13 +208,15 @@ app/
   data/
     coins_seed.json            the starting market: the apps' 32 coins (iOS's file + Android's SHIB week)
   api/
-    router.py                  /v1: auth, me, market
+    router.py                  /v1: auth, me, market, fx, watchlist, settings
     deps.py                    get_current_user (JWT), the services
     openapi_errors.py          every error a route can return, documented in /openapi.json
     routes/
       market.py                GET /v1/market/coins[/{id}], /quotes: ready-made bytes, ETag / 304, public caching
       health.py                /health, /ready (+ Redis and the market's heartbeat)
       auth.py, me.py           ported from FlagKit
+      watchlist.py, settings.py   /v1/me/watchlist, /v1/me/settings (Phase 6A)
+      fx.py                    GET /v1/fx: the ECB's rates on a day, public and cacheable (Phase 6A)
   core/
     middleware.py              request id + log line; which paths are private
     http_cache.py              content ETags, If-None-Match, 304
@@ -211,11 +226,14 @@ app/
   domain/
     money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap,
                                upstream amounts (Phase 3)
+    fractional_index.py        sort keys with room between any two: the watchlist's order (Phase 6A,
+                               ported from RoamReady)
   integrations/                the outside world (Phase 3)
     http.py                    one way to build an HTTP client: User-Agent, timeout, certifi
     rate_limit.py              a token bucket in Redis shared by every process (+ "blocked until" on 429)
     coingecko.py               /coins/markets and /simple/price; floats parsed as Decimal
     coinbase.py                Coinbase's product list, one product's last trade, its candles (REST)
+    frankfurter.py             the ECB's reference rates, any range in one call (Phase 6A)
   market/                      the live market, shared by the ingester (writes) and the API (reads)
     ticks.py                   Tick + the MarketFeed interface
     simulated_feed.py          the apps' random walk, ported from Android
@@ -252,10 +270,12 @@ app/
     coin.py                    coins (text ids, never deleted, + market_data_at) + quotes_latest (+ seq,
                                received_at) + coin_sources (Phase 3) + the term sequence
     candle.py                  candles_1m (partitioned by day), candles_1h, candles_1d, candle_sync (Phase 5)
+    account_data.py            watchlist_items, user_settings, fx_rates (Phase 6A)
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
     market.py                  CoinResponse, QuoteResponse, MarketCoinsResponse, MarketQuotesResponse
+    account.py                 the watchlist, settings and FX shapes (Phase 6A)
     auth.py, errors.py, health.py
   services/
     market_view.py             the API's market: catalogue every 10 s, prices from Redis, built once per batch
@@ -267,6 +287,9 @@ app/
     candle_sync.py             the exchanges' minutes (final), first-run history, CoinGecko fills,
                                roll-ups, sparklines, cache generations (Phase 5)
     chart_service.py           charts: one GROUP BY, cached in Redis until the next bucket (Phase 5)
+    watchlist_service.py       star, unstar, move, import; one writer per person; rebalancing (Phase 6A)
+    settings_service.py        defaults without a row; upsert only the fields sent (Phase 6A)
+    fx.py                      refresh from the newest day; the rate on or before a day (Phase 6A)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
@@ -276,6 +299,7 @@ scripts/
   measure_feed.py              Phase 3: the real market's lag, sources, CPU, CoinGecko calls
   measure_stream.py            Phase 4: thousands of phones: age at the phone, memory, CPU, storms
   measure_candles.py           Phase 5: a million candles: chart build vs cached, pruning, writes, roll-ups
+  measure_account_data.py      Phase 6A: the watchlist, settings and FX over real HTTP (a running API)
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -288,6 +312,8 @@ tests/
   test_candles.py              Phase 5, pure: buckets, the merge rule (Hypothesis), formats, windows
   test_candle_store.py, test_candle_sync.py   the leader's writes; the worker's jobs against fake exchanges
   test_charts.py               every range, the cache and its generations, single flight, Redis down
+  test_fractional_index.py     the sort keys (from RoamReady), Hypothesis, the database's collation
+  test_watchlist.py, test_settings.py, test_fx.py   Phase 6A: idempotency, order, import, locks, rates
   test_stream_protocol.py, test_stream_hub.py
   test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
                                a slow consumer, the drain, the 7 stream contract fixtures
@@ -407,6 +433,15 @@ Measured (dev server, a client on the same Mac, warm):
 - **One 24 h change for every source:** our own price 24 hours ago, from the minute candles.
 - **Sparklines from our hourly candles** once a week of them exists; CoinGecko's stops overwriting them (`sparkline_source`).
 
+**Phase 6A: your watchlist, settings and currencies**
+- **Star is `PUT /me/watchlist/{coinId}`,** with (user, coin) as the primary key: a retried request can't make a duplicate. Unstar succeeds even when there's nothing to remove.
+- **The order is yours, stored as fractional keys:** a move writes one row; a list is re-keyed only when keys grow long or two are equal. New stars go to the end (iOS's way), or to the top on request (Android's newest-first).
+- **The API never sends the sort keys:** every change answers with the whole list in order, and the phone replaces its copy.
+- **One writer per person,** by locking the user's row for each change.
+- **Settings sync the currency and appearance;** the tick interval stays on the device. No row until the first change; a PATCH writes only the fields sent.
+- **Real currency conversion** from the ECB's daily reference rates (Frankfurter, free, no key), fetched hourly by the worker; "the rate on or before a day" for weekends; `stale` when the source can't be reached. Measured live: 0.24 % from Coinbase's own BTC-EUR price, where the old "€ sign on the dollar price" was 7 % off.
+- **"Latest per currency" as one index probe each** (`LATERAL … LIMIT 1`), not `DISTINCT ON` (which sorted the whole table: 12.6 ms → 2.0 ms).
+
 ---
 
 ## Exercises
@@ -473,3 +508,14 @@ Measured (dev server, a client on the same Mac, warm):
 48. Fire 100 requests for the same expired chart at once. How many `date_bin` queries reach PostgreSQL from one process, and from two?
 49. Compare Bitcoin's `change24hPct` with Coinbase's own `open_24h` (`curl https://api.exchange.coinbase.com/products/BTC-USD/stats`). Why might they differ by a little, and which one is the same for every source?
 50. Why is the ALL chart's last bucket anchored to yesterday instead of to a fixed origin? Draw both for a coin listed 300 days ago.
+
+**Phase 6A**
+
+51. Star Bitcoin twice with `curl -X PUT`. What status codes come back, and which database constraint makes the second one harmless?
+52. Star five coins, then `SELECT coin_id, position FROM watchlist_items ORDER BY position;`. Move the last one to the top. How many rows changed?
+53. Run `key_between("V", "W")`, then keep inserting between "V" and the new key. How long until the service rebalances, and what does it write when it does?
+54. Why does the API answer every watchlist change with the whole list instead of "ok"? What would the phone have to do otherwise?
+55. Comment out `_lock()` in `WatchlistService` and run `tests/test_watchlist.py`. Which test fails, and what did the two "phones" write?
+56. `PATCH /v1/me/settings` with `{"currency": "EUR"}` from one client and `{"appearance": "DARK"}` from another at the same time. Why do both survive? Which SQL makes that true?
+57. `GET /v1/fx?date=2025-12-25`. Which day's rates come back, and why?
+58. Run both queries of the Phase 6A summary's first finding with `EXPLAIN ANALYZE`. Why does one sort 12,648 rows and the other read 3?

@@ -14,6 +14,10 @@ THE WORKER (Phase 3): scheduled background jobs, with arq.
     every minute                  rollup_candles_job      the last 3 hours from minutes, 2 days from hours
     hourly at :02 (and at start)  sparklines_job          7-day sparklines from hourly candles
 
+    Phase 6A:
+    hourly at :17 (and at start)  refresh_fx_job          the ECB's rates for the days we don't have
+                                                          (the first run: everything since 2010)
+
 WHY A THIRD PROCESS
 The API answers requests; the ingester leads the market. A slow CoinGecko
 call must delay neither, and neither should restart because of it. arq runs
@@ -39,12 +43,14 @@ from app.core.database import SessionLocal
 from app.core.redis_client import make_redis
 from app.integrations.coinbase import CoinbaseCandles, CoinbaseError, fetch_products
 from app.integrations.coingecko import CoinGeckoClient, CoinGeckoError
+from app.integrations.frankfurter import FrankfurterClient, FxSourceError
 from app.integrations.http import make_http_client
 from app.integrations.rate_limit import SharedBucket
 from app.market.candles import backfill_enabled
 from app.services.candle_partitions import maintain_partitions
 from app.services.candle_sync import bump_generations, refresh_sparklines, rollup_recent, sync_candles
 from app.services.catalogue_refresh import refresh_catalogue
+from app.services.fx import refresh_rates
 from app.services.sources_refresh import refresh_sources
 
 logger = logging.getLogger("app.worker")
@@ -70,12 +76,14 @@ async def startup(ctx: dict) -> None:
     ctx["coingecko"] = make_coingecko_client(ctx["app_redis"])
     ctx["coinbase_http"] = make_http_client(settings.coinbase_rest_url)
     ctx["coinbase_candles"] = make_coinbase_candles(ctx["app_redis"], ctx["coinbase_http"])
+    ctx["fx_http"] = make_http_client(settings.fx_base_url)
     logger.info("Worker started (CoinGecko key: %s).", "yes" if settings.coingecko_api_key else "no, keyless")
 
 
 async def shutdown(ctx: dict) -> None:
     await ctx["coingecko"].http.aclose()
     await ctx["coinbase_http"].aclose()
+    await ctx["fx_http"].aclose()
     await ctx["app_redis"].aclose()
 
 
@@ -138,6 +146,22 @@ async def sparklines_job(ctx: dict) -> str:
     return f"{updated} sparklines from candles"
 
 
+async def refresh_fx_job(ctx: dict) -> str:
+    """
+    Hourly, whatever MARKET_FEED says: real rates are right for the simulated
+    market too (its prices are USD like the real ones). Offline, the call
+    fails, the error is logged, and the API keeps serving the last rates
+    with "stale" once they're old.
+    """
+    async with SessionLocal() as db:
+        try:
+            added = await refresh_rates(db, FrankfurterClient(ctx["fx_http"]), clock.utc_now().date())
+        except FxSourceError as error:
+            logger.warning("FX refresh failed: %s (the last rates stay in use).", error)
+            return f"failed: {error}"
+    return f"{added} rates added"
+
+
 def every_n_minutes(n: int, offset: int = 0) -> set[int]:
     minutes = set()
     for minute in range(offset % n, 60, n):
@@ -147,7 +171,7 @@ def every_n_minutes(n: int, offset: int = 0) -> set[int]:
 
 class WorkerSettings:
     functions = [refresh_catalogue_job, refresh_sources_job, maintain_candles_job, sync_candles_job,
-                 rollup_candles_job, sparklines_job]
+                 rollup_candles_job, sparklines_job, refresh_fx_job]
     cron_jobs = [
         cron(refresh_catalogue_job, minute=every_n_minutes(settings.catalogue_refresh_minutes), run_at_startup=True),
         cron(refresh_sources_job, minute={7, 37}, run_at_startup=True),
@@ -159,6 +183,9 @@ class WorkerSettings:
         # just closed (every 5 s) is in by then.
         cron(rollup_candles_job, second={10}),
         cron(sparklines_job, minute={2}, run_at_startup=True),
+        # The ECB publishes around 16:00 Frankfurt time on business days: an
+        # hourly check has it here within the hour, for one small request.
+        cron(refresh_fx_job, minute={17}, run_at_startup=True),
     ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     on_startup = startup

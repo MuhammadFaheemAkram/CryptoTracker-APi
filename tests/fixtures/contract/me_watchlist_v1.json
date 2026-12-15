@@ -1,0 +1,21 @@
+{
+  "items": [
+    {
+      "coinId": "bitcoin",
+      "addedAt": "2026-12-13T12:00:30.000Z"
+    },
+    {
+      "coinId": "ethereum",
+      "addedAt": "2026-11-02T09:15:00.000Z"
+    }
+  ],
+  "count": 2,
+  "imported": 1,
+  "alreadyThere": 1,
+  "skipped": [
+    {
+      "coinId": "old-coin-id",
+      "reason": "UNKNOWN_COIN"
+    }
+  ]
+}

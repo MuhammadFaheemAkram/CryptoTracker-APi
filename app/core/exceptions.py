@@ -20,6 +20,7 @@ The codes (Phase 1; later phases add theirs here):
     VALIDATION_ERROR (422)  BUSINESS_RULE (422)  UNAUTHORIZED (401)  FORBIDDEN (403)
     NOT_FOUND (404)  METHOD_NOT_ALLOWED (405)  CONFLICT (409)  EMAIL_TAKEN (409)
     RATE_LIMITED (429, with Retry-After)  SERVER_BUSY (503)  INTERNAL_ERROR (500)
+Phase 6A: WATCHLIST_FULL (422), NOT_IN_WATCHLIST (422)
 
 WHY SPECIFIC CODES? The phone shouldn't parse English text to know which
 field to mark red. `code` is the contract; `detail` is for people.
@@ -97,6 +98,18 @@ class ConflictError(AppError):
 
     status_code = status.HTTP_409_CONFLICT
     code = "CONFLICT"
+
+
+class WatchlistFullError(BusinessRuleError):
+    """Starring one more coin than settings.watchlist_max_items allows."""
+
+    code = "WATCHLIST_FULL"
+
+
+class NotInWatchlistError(BusinessRuleError):
+    """A move relative to a coin that isn't in the watchlist ("put bitcoin after dogecoin", unstarred)."""
+
+    code = "NOT_IN_WATCHLIST"
 
 
 class EmailTakenError(ConflictError):

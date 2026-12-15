@@ -48,7 +48,7 @@
 
   260 tests (+ 3 opt-in live), mutation check 20/20. Measured: 2,000 phones at 1 msg/s = 15 % of a core per 1,000 phones, 94 KB per phone (53 KB without compression), freshest quote at the phone p50 116 ms / p99 270 ms; 5,000 phones p99 336 ms. The storm measurement found that uvicorn closes WebSockets itself on shutdown (all 2,000 back within 1.2 s); with the drain first, reconnects spread over 10 s (busiest second 245). See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
   - **Changed in Phase 4:** `heartbeat` was added to the server's messages (the sketch had only WebSocket pings, which apps can't see). `auth` and `alert` stay for Phase 7. Compression is on (9× fewer bytes).
-- **Phase 5 built** (2026-12-15), waiting for review:
+- **Phase 5 committed** (`ba2d520`, 2026-12-16):
   - one-minute candles from the prices the market accepted, built in the leader's memory, one merging upsert every 5 s (open/close by time, never a final minute); `candles_1m` in daily partitions (created ahead by the worker, checked by the leader, dropped after 14 days);
   - the worker: Coinbase's own minutes every 5 minutes replace ours and fill gaps (filled / corrected / confirmed); first-run history (Coinbase: 31 days of hours, every day since listing; CoinGecko for the rest), resumable, four coins at a time, one run at a time, a shared rate budget; roll-ups to hours and days every minute; sparklines from hours;
   - `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`: closed buckets only, ≤ 366 points, `nextUpdateAt`, cached in Redis until then, generations when the past changes, single flight, ETag / 304;
@@ -56,6 +56,14 @@
 
   302 tests (+ 3 opt-in live), mutation check 32/32. Measured: chart built from PostgreSQL p50 2–11 ms, from Redis 0.2–0.4 ms (a million candles); the 1D query opens 2 of 18 partitions; the leader's candle write 4 ms every 5 s. Live: the first run in 79 s (458 calls, Bitcoin's days back to 2015); our provisional minutes' close identical to the exchange's in 100 % of minutes. The live checks found and fixed: overlapping syncs, a 6× too slow first run, zero-volume minutes counted as gaps, a frozen price making February candles, a two-week-old ALL chart. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
   - **Changed in Phase 5:** ranges are `LIVE / 1D / 7D / 1M / 1Y / ALL` with up to 366 points (1Y needs 365 days). Candles carry no `trades` count (Coinbase's REST candles don't have it). The 24 h change is ours, not the exchange's (Coinbase's covers 23–24 hours).
+- **Phase 6A built** (2026-12-16), waiting for review (Phase 6 split as planned: 6A first, because the ledger needs each day's FX rate):
+  - the watchlist: `PUT` / `DELETE /me/watchlist/{coinId}` (idempotent), `POST …/{coinId}/move {afterCoinId}`, `POST …/import`; fractional keys (from RoamReady), new stars at the end (or `TOP`), one writer per person (row lock), every answer the whole list without keys;
+  - settings: currency and appearance per account, no row until the first change, PATCH writes only the fields sent; the tick interval stays on the device;
+  - FX: the ECB's reference rates via Frankfurter, fetched hourly by the worker (first run: everything since 2010 in one call), "the rate on or before a day", `GET /v1/fx[?date]` (public, ETag), `stale`.
+
+  366 tests (+ 3 opt-in live), mutation check 29/29. Live: 12,648 rates in 1.9 s; watchlist and settings endpoints 1.9–3.1 ms; 40 concurrent drags from two phones all consistent; our EUR price 0.24 % from Coinbase's BTC-EUR (the old "€ on the dollar price": 7 %). The live check found `DISTINCT ON` sorting the whole rates table (GET /fx 12.6 ms → 2.0 ms with per-currency index probes). See [PHASE_6A_SUMMARY.md](PHASE_6A_SUMMARY.md).
+  - **Changed in Phase 6A:** the watchlist API sends no positions (the array's order is the order); moves name the coin it follows, not an index. A new star's place is settled (end, or `TOP`). Appearance syncs, as planned (RoamReady kept it per device; the apps may keep a local override).
+- **Phase 6B next:** the portfolio ledger (BUY / SELL / TRANSFER_IN, phone-made UUIDs), FIFO positions and realized / unrealized P/L, `INSUFFICIENT_BALANCE` with a race test, each transaction's USD rate from `fx_rates`, `GET /me/portfolio?currency=`, value history.
 
 ---
 

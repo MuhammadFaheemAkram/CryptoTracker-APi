@@ -208,3 +208,28 @@ The first live run fetched history one call at a time and finished a sixth of it
 
 ### "Every 5 minutes" doesn't mean "one at a time"
 A scheduler starts a job on time; it doesn't wait for the previous one. arq makes each cron tick unique, but the run at startup is a different job, and a slow first run (years of history) easily lasts past the next tick. Live, two syncs overlapped and both failed creating the same bookmark. The fix has two halves: make the overlap impossible (an advisory lock: `pg_try_advisory_lock`, skip if taken) AND make the code survive it anyway (`ON CONFLICT DO NOTHING`). The lock is session-level, on a connection held for the run, so a crashed worker can't leave it stuck, which a Redis key with a guessed TTL could.
+
+---
+
+## Phase 6A: Your Watchlist, Settings and Currencies
+
+### Idempotency is a design choice, not a retry library
+"Star bitcoin" is `PUT /me/watchlist/bitcoin`, and (user_id, coin_id) is the primary key. The coin id names the thing being created, so a phone that times out and retries gets `200` and the same list, never a duplicate. `DELETE` returns `200` when there was nothing to delete, for the same reason: the retried request must not fail. Android analogy: `@Insert(onConflict = IGNORE)` on a table whose key is the coin id.
+
+### An order where a move writes one row
+Integers (`sortIndex`) renumber the whole list on every drag, and two phones renumbering the same rows undo each other. Fractional keys (base 62, "a key between any two keys") change one row per move. Keys grow when you keep inserting into the same gap, so the service re-keys the list when one gets longer than 24 characters. Ported from RoamReady, tests included: the same problem gets the same proven solution.
+
+### Don't make the phone sort
+The sort keys stay on the server. Every watchlist call answers with the whole list in order, and the phone replaces its copy. Two reasons. Byte order vs locale order: in a phone's default comparison, "a" < "B", while our keys need "B" < "a". And "apply this change to your local list" is logic that would be written twice, on two platforms, and differ.
+
+### One writer per person
+Every watchlist change starts with `SELECT … FROM users WHERE id = :me FOR UPDATE`. Two phones starring at the same instant would otherwise both read "the last key is W" and both write "X". The lock serializes one person's writes and nobody else's, and costs nothing because one person's taps are seconds apart.
+
+### What syncs and what stays on the phone
+If a setting should follow you to a new phone, it's an account setting: the currency. If it describes this phone, it stays on the phone: the tick interval (mobile data vs Wi-Fi). There's no settings row until the first change, so existing accounts need no backfill. A `PATCH` upserts only the fields sent, so two phones changing different settings at once both win.
+
+### Reference data: fetch from a bookmark, say when it's old
+The worker asks Frankfurter for the days after the newest rate it has: the first run fetches 16 years in one call; most hourly runs ask for "tomorrow" and get "nothing yet". Weekends have no rates, so the rate for a day is the last one published on or before it. When the newest rate is older than a long weekend, the API still answers, and says `stale`.
+
+### "Latest row per group": measure the textbook answer
+`DISTINCT ON (quote) … ORDER BY quote, day DESC` reads well, but the index is (quote, day) ascending, and "quote ascending, day descending" is neither that order nor its reverse. PostgreSQL sorted all 12,648 rows on every request. A `LATERAL` subquery with `ORDER BY day DESC LIMIT 1` per currency walks the index backwards and stops at the first row: 9.7 ms → 0.06 ms. A test runs EXPLAIN with sequential scans off and fails on any Sort.

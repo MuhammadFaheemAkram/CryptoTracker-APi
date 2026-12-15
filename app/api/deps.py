@@ -32,6 +32,8 @@ from app.repositories import UserRepository
 from app.core.redis_client import get_redis_bytes
 from app.services import AuthService, MarketService, MeService
 from app.services.chart_service import ChartService
+from app.services.settings_service import SettingsService
+from app.services.watchlist_service import WatchlistService
 from app.services.auth_service import refuse_disabled
 
 # "An AsyncSession, created by get_db()".
@@ -95,3 +97,18 @@ async def get_chart_service(db: DbSession) -> ChartService:
 
 
 ChartServiceDep = Annotated[ChartService, Depends(get_chart_service)]
+
+
+# ------------------------------------------------------------------ your data (Phase 6A)
+
+
+async def get_watchlist_service(db: DbSession, user: CurrentUser) -> WatchlistService:
+    return WatchlistService(db, user)
+
+
+async def get_settings_service(db: DbSession, user: CurrentUser) -> SettingsService:
+    return SettingsService(db, user)
+
+
+WatchlistServiceDep = Annotated[WatchlistService, Depends(get_watchlist_service)]
+SettingsServiceDep = Annotated[SettingsService, Depends(get_settings_service)]

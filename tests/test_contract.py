@@ -10,6 +10,10 @@ into their own tests in 7A and decode:
                                from the ingester's snapshot, the rest saved
     market_chart_v1.json       GET /v1/market/coins/bitcoin/chart?range=LIVE (Phase 5):
                                three minutes, one without a volume
+    me_watchlist_v1.json       POST /v1/me/watchlist/import (Phase 6A): the list in order,
+                               with what was imported and what was skipped
+    me_settings_v1.json        GET /v1/me/settings after a change (Phase 6A)
+    fx_v1.json                 GET /v1/fx (Phase 6A): Friday's rates on a Sunday
     error_not_found_v1.json    the one error shape (requestId fixed for the file)
     market_coins_future.json   hand-written: a LATER server, with fields the
                                apps don't know yet and every nullable field
@@ -25,13 +29,13 @@ diff shows the apps' developers exactly what moved):
 
 import json
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from app.market.snapshot import write_batch
 from app.market.state import LiveQuote
-from app.models import MinuteCandle
+from app.models import FxRate, MinuteCandle
 from app.schemas import MarketChartResponse, MarketCoinsResponse, MarketQuotesResponse
 from tests.conftest import API, FROZEN_NOW, TestSessionLocal
 
@@ -90,6 +94,33 @@ async def test_a_chart_is_exactly_the_v1_fixture(client, market):
     response = await client.get(f"{API}/market/coins/bitcoin/chart", params={"range": "LIVE"})
     check_against_fixture("market_chart_v1.json", response.json())
     MarketChartResponse.model_validate(response.json())
+
+
+async def test_the_watchlist_import_is_exactly_the_v1_fixture(user_client, market):
+    await user_client.put(f"{API}/me/watchlist/bitcoin")
+    response = await user_client.post(f"{API}/me/watchlist/import", json={"items": [
+        {"coinId": "ethereum", "addedAt": "2026-11-02T09:15:00Z"},
+        {"coinId": "bitcoin"},
+        {"coinId": "old-coin-id"},
+    ]})
+    check_against_fixture("me_watchlist_v1.json", response.json())
+
+
+async def test_settings_are_exactly_the_v1_fixture(user_client):
+    response = await user_client.patch(f"{API}/me/settings", json={"currency": "EUR"})
+    check_against_fixture("me_settings_v1.json", response.json())
+
+
+async def test_fx_rates_are_exactly_the_v1_fixture(client):
+    async with TestSessionLocal() as session:
+        session.add_all([
+            FxRate(quote="EUR", day=date(2026, 12, 11), rate=Decimal("0.92421")),
+            FxRate(quote="GBP", day=date(2026, 12, 11), rate=Decimal("0.77177")),
+            FxRate(quote="JPY", day=date(2026, 12, 11), rate=Decimal("161.2")),
+        ])
+        await session.commit()
+    response = await client.get(f"{API}/fx")
+    check_against_fixture("fx_v1.json", response.json())
 
 
 async def test_the_error_shape_is_the_v1_fixture(client, market):

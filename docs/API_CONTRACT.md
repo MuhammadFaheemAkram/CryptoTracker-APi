@@ -35,7 +35,7 @@ Every error has one shape ([`error_not_found_v1.json`](../tests/fixtures/contrac
 - `requestId` is also in the `X-Request-ID` header. Show or log it: it finds the request in the server logs.
 - `429 RATE_LIMITED` and `503 SERVER_BUSY` carry `Retry-After` (seconds).
 
-Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`.
+Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`. Phase 6A: `WATCHLIST_FULL`, `NOT_IN_WATCHLIST` (both 422).
 
 ---
 
@@ -154,6 +154,25 @@ Live prices for the coins on screen, at the phone's pace (1 s / 2 s / 5 s), with
 
 A quote in the stream has exactly the fields of a quote in `GET /v1/market/quotes`, and `seq` is the same numbering.
 
+### `GET /v1/fx[?date=YYYY-MM-DD]` (Phase 6A)
+
+The European Central Bank's reference rates in force on a day (default: the newest). Fixture: [`fx_v1.json`](../tests/fixtures/contract/fx_v1.json).
+
+```json
+{"base": "USD", "date": "2026-12-11", "rates": {"EUR": "0.92421", "GBP": "0.77177", "JPY": "161.2", "USD": "1"},
+ "stale": false, "source": "European Central Bank reference rates, via Frankfurter"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `rates` | 1 USD = rate × currency, as money text. Always contains `"USD": "1"`. A currency with no rate yet is absent. |
+| `date` | The ECB business day the rates were published. On a weekend or holiday, the last business day before (Friday's on Sunday). `null` when the server has no rates at all. |
+| `stale` | The newest rates are more than 5 days old: the server can't reach its source. Still usable; say so quietly. |
+
+- **Showing a price in the chosen currency:** `price × rates[currency]`, then format with that currency's symbol and digits (JPY has none). Before Phase 6A both apps formatted the USD number with the other currency's symbol: 7 % too high in EUR, 28 % in GBP.
+- Rates change once per business day: `Cache-Control: public, max-age=3600` (a date a week back or older: a day), ETag / `304`. Fetch at launch and when the currency setting changes; don't poll.
+- A future `date`: `422`.
+
 ---
 
 ## Accounts
@@ -171,6 +190,38 @@ Signing in is optional: the market works without it. From Phase 6 an account kee
 
 Token fields are snake_case (the OAuth2 standard names them). Access tokens last 60 minutes, refresh tokens 30 days. Everything under `/v1/me` and `/v1/auth` is `Cache-Control: private, no-store`.
 
+### The watchlist (Phase 6A, login required)
+
+Your starred coins, **in your order**. Every call answers with the whole list ([`me_watchlist_v1.json`](../tests/fixtures/contract/me_watchlist_v1.json) shows the import's answer, a superset):
+
+```json
+{"items": [{"coinId": "bitcoin", "addedAt": "2026-12-13T12:00:30.000Z"}, {"coinId": "ethereum", "addedAt": "2026-11-02T09:15:00.000Z"}], "count": 2}
+```
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/me/watchlist` | | the list |
+| `PUT /v1/me/watchlist/{coinId}` | optional `{"position": "TOP" \| "BOTTOM"}` | `201` newly starred (at the end, or the top with `TOP`) · `200` already starred (it keeps its place) · `404` unknown coin · `422 WATCHLIST_FULL` (200 coins) |
+| `DELETE /v1/me/watchlist/{coinId}` | | `200`, also when it wasn't starred |
+| `POST /v1/me/watchlist/{coinId}/move` | `{"afterCoinId": "ethereum"}` or `{"afterCoinId": null}` (to the top) | `200` · `404` the coin isn't starred · `422 NOT_IN_WATCHLIST` (`afterCoinId` isn't) |
+| `POST /v1/me/watchlist/import` | `{"items": [{"coinId": "solana", "addedAt": "…"}, …]}` (≤ 500, the phone's display order) | `200` the list + `imported`, `alreadyThere`, `skipped: [{coinId, reason: UNKNOWN_COIN \| WATCHLIST_FULL}]` |
+
+- **The array's order is the order.** There is no index or position field: after any call, replace your local list with the answer.
+- **A drag:** send the coin it now follows, as the phone shows it after the drop (`null` when it's first). Not an index: two phones dragging at once can't renumber each other.
+- **Retries are safe:** `PUT` and `DELETE` are idempotent; the import can run twice (the second run imports nothing).
+- **At first sign-in:** upload the local stars once with `import`, then use the server's list. Unknown ids are skipped, not fatal.
+
+### Settings (Phase 6A, login required)
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/me/settings` | | `{"currency": "USD", "appearance": "SYSTEM", "updatedAt": null}` (the defaults until the first change) |
+| `PATCH /v1/me/settings` | only what changed: `{"currency": "EUR"}` | the settings ([`me_settings_v1.json`](../tests/fixtures/contract/me_settings_v1.json)) |
+
+- `currency`: `USD`, `EUR`, `GBP`, `JPY`. `appearance`: `SYSTEM`, `LIGHT`, `DARK` (Android's enum names; iOS maps its lower-case raw values).
+- An explicit `null`, another value, or an unknown field: `422`.
+- **The tick interval is not here:** it describes the device (a phone on mobile data wants Paused, the tablet on Wi-Fi 1 s), so it stays in DataStore / UserDefaults. The apps may also keep a local appearance override.
+
 ---
 
 ## For the app phases (7A)
@@ -181,4 +232,5 @@ Token fields are snake_case (the OAuth2 standard names them). Access tokens last
 - `stale` (Phase 3): decode it with a default of `false`, so older fixtures still decode, and show a stale price as old rather than live.
 - Charts (Phase 5): decode `market_chart_v1.json`, including its `null` volume. The Live chart starts from `range=LIVE` and then appends stream quotes; 1D / 7D / 1M / 1Y replace today's seed-based `7D` view.
 - The stream (Phase 4): decode its seven message types from the `stream_*_v1.json` fixtures; ignore unknown `type`s and fields. Snapshot replaces, quotes apply. Paused = `unsubscribe`.
+- Your data (Phase 6A): decode `me_watchlist_v1.json`, `me_settings_v1.json`, `fx_v1.json`. Android's watchlist becomes the server's order (newest first is available with `"position": "TOP"`); iOS's `sortIndex` is set from the array index after each answer.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

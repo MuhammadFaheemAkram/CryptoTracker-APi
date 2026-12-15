@@ -135,7 +135,7 @@ async def clean_tables():
         await connection.execute(
             text(
                 "TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest, coin_sources, "
-                "candles_1m, candles_1h, candles_1d, candle_sync RESTART IDENTITY CASCADE"
+                "candles_1m, candles_1h, candles_1d, candle_sync, fx_rates RESTART IDENTITY CASCADE"
             )
         )
     await get_redis().flushdb()

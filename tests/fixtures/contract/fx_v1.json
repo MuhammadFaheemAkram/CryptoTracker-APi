@@ -1,0 +1,12 @@
+{
+  "base": "USD",
+  "date": "2026-12-11",
+  "rates": {
+    "EUR": "0.92421",
+    "GBP": "0.77177",
+    "JPY": "161.2",
+    "USD": "1"
+  },
+  "stale": false,
+  "source": "European Central Bank reference rates, via Frankfurter"
+}

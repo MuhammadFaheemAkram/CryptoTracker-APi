@@ -5,6 +5,7 @@ Importing `app.models` registers every table on Base.metadata, which is what
 Alembic's autogenerate and the tests' create_all() read.
 """
 
+from app.models.account_data import FxRate, UserSettings, WatchlistItem
 from app.models.base import Base
 from app.models.candle import MINUTE_PARTITION_PREFIX, CandleSync, DayCandle, HourCandle, MinuteCandle
 from app.models.coin import COIN_ID_PATTERN, Coin, CoinSource, LatestQuote
@@ -14,6 +15,9 @@ from app.models.user import User
 
 __all__ = [
     "Base",
+    "FxRate",
+    "UserSettings",
+    "WatchlistItem",
     "CandleSync",
     "DayCandle",
     "HourCandle",
