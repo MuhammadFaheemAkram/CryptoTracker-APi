@@ -40,7 +40,7 @@
 
   231 tests (+ 3 opt-in live), mutation check 64/64. Measured live: trade → subscriber p50 225 ms / p99 887 ms, ingester 1.9 % of a core, 72 CoinGecko calls an hour. The live check found three bugs (fixed): a pretend price refusing the real one, a 10 s close wait on dead connections, quiet coins stuck on the fallback. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
   - **Changed in Phase 3:** Coinbase *Exchange* (`ws-feed.exchange.coinbase.com`), not Advanced Trade: it has per-product sequences, trade ids and `last_trade_id` heartbeats. CoinGecko polls every coin, not only the unmapped ones (one call either way), so it's everyone's fallback. Sources are refreshed every 30 min, not with the catalogue. A `stale` field was added to quotes (the sketch had age only).
-- **Phase 4 built** (2026-12-15), waiting for review:
+- **Phase 4 committed** (`38867b8`, 2026-12-15):
   - `GET /v1/ws` and `docs/STREAM_PROTOCOL.md` v1: `subscribe {coins | "all", throttleMs 1000/2000/5000}` (replaces, answered with a snapshot), `unsubscribe` (Paused), `ping`; `hello`, `snapshot`, `quotes`, `heartbeat`, `pong`, `error`, `closing {reason, retryMs}`; close codes per reason;
   - `QuoteHub` per API process: one Redis subscription, the whole market in memory (subscribe-then-snapshot), a synchronous join per phone, batch gaps repaired from the snapshot, Redis outages survived with phones connected, stale pushed by a deadline heap;
   - per phone: a receiver and a single sender, conflation by a set of changed coins, the phone's pace, heartbeats, a 10 s send limit (`slow_consumer`), ~1 h max age, size/rate limits, caps per process and per IP;
@@ -48,6 +48,14 @@
 
   260 tests (+ 3 opt-in live), mutation check 20/20. Measured: 2,000 phones at 1 msg/s = 15 % of a core per 1,000 phones, 94 KB per phone (53 KB without compression), freshest quote at the phone p50 116 ms / p99 270 ms; 5,000 phones p99 336 ms. The storm measurement found that uvicorn closes WebSockets itself on shutdown (all 2,000 back within 1.2 s); with the drain first, reconnects spread over 10 s (busiest second 245). See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
   - **Changed in Phase 4:** `heartbeat` was added to the server's messages (the sketch had only WebSocket pings, which apps can't see). `auth` and `alert` stay for Phase 7. Compression is on (9× fewer bytes).
+- **Phase 5 built** (2026-12-15), waiting for review:
+  - one-minute candles from the prices the market accepted, built in the leader's memory, one merging upsert every 5 s (open/close by time, never a final minute); `candles_1m` in daily partitions (created ahead by the worker, checked by the leader, dropped after 14 days);
+  - the worker: Coinbase's own minutes every 5 minutes replace ours and fill gaps (filled / corrected / confirmed); first-run history (Coinbase: 31 days of hours, every day since listing; CoinGecko for the rest), resumable, four coins at a time, one run at a time, a shared rate budget; roll-ups to hours and days every minute; sparklines from hours;
+  - `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`: closed buckets only, ≤ 366 points, `nextUpdateAt`, cached in Redis until then, generations when the past changes, single flight, ETag / 304;
+  - the 24 h change from our own minute 24 hours ago, for every source.
+
+  302 tests (+ 3 opt-in live), mutation check 32/32. Measured: chart built from PostgreSQL p50 2–11 ms, from Redis 0.2–0.4 ms (a million candles); the 1D query opens 2 of 18 partitions; the leader's candle write 4 ms every 5 s. Live: the first run in 79 s (458 calls, Bitcoin's days back to 2015); our provisional minutes' close identical to the exchange's in 100 % of minutes. The live checks found and fixed: overlapping syncs, a 6× too slow first run, zero-volume minutes counted as gaps, a frozen price making February candles, a two-week-old ALL chart. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
+  - **Changed in Phase 5:** ranges are `LIVE / 1D / 7D / 1M / 1Y / ALL` with up to 366 points (1Y needs 365 days). Candles carry no `trades` count (Coinbase's REST candles don't have it). The 24 h change is ours, not the exchange's (Coinbase's covers 23–24 hours).
 
 ---
 

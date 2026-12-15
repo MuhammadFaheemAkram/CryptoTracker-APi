@@ -8,6 +8,8 @@ into their own tests in 7A and decode:
     market_coin_v1.json        exactly what GET /v1/market/coins/bitcoin sends
     market_quotes_v1.json      GET /v1/market/quotes (Phase 2): two coins live
                                from the ingester's snapshot, the rest saved
+    market_chart_v1.json       GET /v1/market/coins/bitcoin/chart?range=LIVE (Phase 5):
+                               three minutes, one without a volume
     error_not_found_v1.json    the one error shape (requestId fixed for the file)
     market_coins_future.json   hand-written: a LATER server, with fields the
                                apps don't know yet and every nullable field
@@ -29,8 +31,9 @@ from pathlib import Path
 
 from app.market.snapshot import write_batch
 from app.market.state import LiveQuote
-from app.schemas import MarketCoinsResponse, MarketQuotesResponse
-from tests.conftest import API, FROZEN_NOW
+from app.models import MinuteCandle
+from app.schemas import MarketChartResponse, MarketCoinsResponse, MarketQuotesResponse
+from tests.conftest import API, FROZEN_NOW, TestSessionLocal
 
 CONTRACT_DIR = Path(__file__).resolve().parent / "fixtures" / "contract"
 UPDATING = os.environ.get("UPDATE_CONTRACT") == "1"
@@ -69,6 +72,24 @@ async def test_the_quotes_snapshot_is_exactly_the_v1_fixture(client, market, red
     response = await client.get(f"{API}/market/quotes")
     check_against_fixture("market_quotes_v1.json", response.json())
     MarketQuotesResponse.model_validate(response.json())  # and it matches the documented schema
+
+
+async def test_a_chart_is_exactly_the_v1_fixture(client, market):
+    start = FROZEN_NOW.replace(second=0, microsecond=0) - timedelta(minutes=3)
+    async with TestSessionLocal() as session:
+        for index, (open_, high, low, close, volume) in enumerate([
+            ("67210.5", "67250", "67190.25", "67240.5", "3.21754"),
+            ("67240.5", "67301.42", "67233", "67290", "1.5"),
+            ("67290", "67295.01", "67180", "67182.75", None),
+        ]):
+            bucket = start + timedelta(minutes=index)
+            session.add(MinuteCandle(coin_id="bitcoin", bucket_start=bucket, open=Decimal(open_), high=Decimal(high),
+                                     low=Decimal(low), close=Decimal(close),
+                                     volume=None if volume is None else Decimal(volume), open_at=bucket, close_at=bucket))
+        await session.commit()
+    response = await client.get(f"{API}/market/coins/bitcoin/chart", params={"range": "LIVE"})
+    check_against_fixture("market_chart_v1.json", response.json())
+    MarketChartResponse.model_validate(response.json())
 
 
 async def test_the_error_shape_is_the_v1_fixture(client, market):

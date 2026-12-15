@@ -264,7 +264,8 @@ class CoinbaseFeed:
             state.trade_id = trade_id
         state.price = price
         state.open_24h = parse_price(message.get("open_24h"))
-        return [Tick(self.products[product_id], price, parse_time(message["time"]), SOURCE_COINBASE, state.open_24h)]
+        size = parse_price(message.get("last_size"))  # Phase 5: the candle's volume
+        return [Tick(self.products[product_id], price, parse_time(message["time"]), SOURCE_COINBASE, state.open_24h, size=size)]
 
     def _on_heartbeat(self, message: dict) -> list[Tick]:
         self.heartbeats = self.heartbeats + 1

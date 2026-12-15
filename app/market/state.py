@@ -71,6 +71,25 @@ Coinbase trade a minute) would then look stale to every reader of Redis, so
 an unchanged quote is marked again once its last SENT version is 15 s old:
 its updatedAt reaches phones at least every 15 s, and "stale" only ever
 means "we really don't know".
+
+CANDLES (Phase 5)
+Every price the market ACCEPTS (stored, not a repeat) also goes to the
+leader's CandleBuilder (app/market/candles.py), so the history is exactly
+the prices phones were shown, without the held fat fingers and the ignored
+fallbacks. Except a price that is already OLD when it arrives (more than an
+hour): found in the live check, MATIC's CoinGecko price, frozen since
+February, became a candle in February (and a partition for it). It was the
+coin's price then, but it isn't a trade happening now: history comes from
+the exchanges (app/services/candle_sync.py), not from late news.
+
+THE 24 h CHANGE (Phase 5): ONE DEFINITION FOR EVERY SOURCE
+Coinbase sends its own open_24h; CoinGecko its own 24 h percentage, from
+many exchanges. Switching sources (Coinbase down, CoinGecko takes over) made
+the percentage jump although the price didn't. From Phase 5 the leader reads
+each coin's price 24 hours ago from our own minute candles every minute
+(set_reference_24h), and every source's tick is measured against THAT. The
+source's own figure is only the fallback, for a coin without 24 hours of
+candles yet.
 """
 
 from collections.abc import Callable
@@ -79,6 +98,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from app.domain.money import MONEY_CONTEXT
+from app.market.candles import CandleBuilder
 from app.market.freshness import real_replaces_pretend, stale_after_seconds
 from app.market.ticks import Tick
 
@@ -89,6 +109,8 @@ MAX_FUTURE = timedelta(seconds=30)
 # The bad-tick filter: a move above max(JUMP_FLOOR, JUMP_FACTOR x typical) is held.
 JUMP_FLOOR = 0.05
 JUMP_FACTOR = 50.0
+# A price older than this when it arrives doesn't become a candle (Phase 5).
+CANDLE_MAX_AGE = timedelta(hours=1)
 # The typical move is an exponential moving average: each accepted move
 # counts for 5 %, so it follows the coin's mood over the last ~20 moves.
 TYPICAL_MOVE_WEIGHT = 0.05
@@ -125,6 +147,7 @@ class MarketState:
         last_seq: int = 0,
         primary_sources: dict[str, str] | None = None,
         stale_after: Callable[[str], float] = stale_after_seconds,
+        candles: CandleBuilder | None = None,
     ):
         self.known_coins = known_coins
         self.quotes: dict[str, LiveQuote] = {}
@@ -136,6 +159,9 @@ class MarketState:
         if primary_sources is not None:
             self.primary_sources = dict(primary_sources)
         self._stale_after = stale_after
+        # Phase 5: accepted prices -> minute candles; the price 24 hours ago, per coin.
+        self.candles = candles
+        self.reference_24h: dict[str, Decimal] = {}
         # The sequence number of the last batch written to Redis (or the
         # floor a new leader starts from). See app/market/snapshot.py.
         self.last_seq = last_seq
@@ -162,6 +188,7 @@ class MarketState:
         self.jumps_confirmed = 0
         self.jumps_rejected = 0
         self.primary_regained = 0  # a primary's heartbeat took a coin back from a fallback
+        self.candles_too_old = 0  # accepted prices too old to become candles
 
     def set_catalogue(self, known_coins: set[str], primary_sources: dict[str, str]) -> None:
         """The leader re-read the catalogue (a coin listed, a source found)."""
@@ -170,6 +197,10 @@ class MarketState:
         for coin_id in list(self._held):
             if coin_id not in known_coins:
                 del self._held[coin_id]
+
+    def set_reference_24h(self, prices: dict[str, Decimal]) -> None:
+        """Each coin's price 24 hours ago, from the minute candles (the leader, every minute)."""
+        self.reference_24h = dict(prices)
 
     def is_fresh(self, quote: LiveQuote, now: datetime) -> bool:
         return (now - quote.quoted_at).total_seconds() <= self._stale_after(quote.source)
@@ -254,9 +285,18 @@ class MarketState:
     def _store(self, tick: Tick, received_at: datetime, current: LiveQuote | None) -> bool:
         """The tick passed every rule: it becomes the coin's quote. True when marked."""
         coin_id = tick.coin_id
-        # The 24 h change: from the source's open_24h when it gives one,
-        # otherwise the last known change (or 0 for a brand-new coin).
-        if tick.open_24h is not None and tick.open_24h > 0:
+        if self.candles is not None and not tick.is_repeat:
+            if tick.exchange_time >= received_at - CANDLE_MAX_AGE:
+                self.candles.add(coin_id, tick.price, tick.exchange_time, tick.size)
+            else:
+                self.candles_too_old = self.candles_too_old + 1
+        # The 24 h change: against our own candle of 24 hours ago (Phase 5),
+        # else the source's open_24h, else the last known change (or 0 for a
+        # brand-new coin).
+        reference = self.reference_24h.get(coin_id)
+        if reference is not None and reference > 0:
+            change = change_pct(tick.price, reference)
+        elif tick.open_24h is not None and tick.open_24h > 0:
             change = change_pct(tick.price, tick.open_24h)
         elif current is not None:
             change = current.change_24h_pct

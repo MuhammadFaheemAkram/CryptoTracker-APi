@@ -10,7 +10,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 1 committed (`7fc0fa9`): foundation, accounts, exact money, the coin catalogue, the public market API.
 - Phase 2 committed (`ea12ff3`): the ingester (one leader by PostgreSQL advisory lock, a hot standby, fencing tokens), the apps' random walk on the server, the live market in Redis, `GET /v1/market/quotes`.
 - Phase 3 committed (`088199b`): real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
-- **Phase 4 built, waiting for review:** the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
+- Phase 4 committed (`38867b8`): the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
+- **Phase 5 built, waiting for review:** candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -67,6 +68,7 @@ createdb -h localhost -O cryptotracker_api_user cryptotracker_test_db
 - `JWT_SECRET_KEY` (32+ characters);
 - `DEMO_USER_PASSWORD` (the seeded demo account);
 - `MARKET_FEED=live` for real prices (Phase 3; the default is `simulated`, the apps' random walk, which needs no internet);
+- optionally `CANDLE_BACKFILL=true|false` (Phase 5): whether the worker loads history from the exchanges. The default follows `MARKET_FEED`: on with `live`, off with `simulated` (a random walk has no history to agree with);
 - optionally `COINGECKO_API_KEY`: CoinGecko's free Demo key, which you create yourself at coingecko.com/en/developers/dashboard. Without it the same API answers by IP with a lower limit, which our ~1.2 calls a minute stay well under.
 
 **Redis** (Phase 2) must be running (`brew services start redis`). The dev server uses database 1, the tests database 3.
@@ -93,13 +95,23 @@ The **ingester** (Phase 2): the process that moves the market. Run it in a secon
 
 Without an ingester the API still works: it serves the last saved prices, and `/ready` says `"market": "stale"`. Ctrl-C (SIGTERM) stops a leader gracefully and the standby continues from its exact last prices. Faster ticks for the simulated market: `SIM_STEP_MS=200`.
 
-The **worker** (Phase 3): the catalogue from CoinGecko every 5 minutes, and which coins Coinbase trades (`coin_sources`) every 30 minutes. Both also run at start, so run it once before the first live ingester, or every coin is polled from CoinGecko until it does:
+The **worker** (Phase 3): the catalogue from CoinGecko every 5 minutes, and which coins Coinbase trades (`coin_sources`) every 30 minutes. Both also run at start, so run it once before the first live ingester, or every coin is polled from CoinGecko until it does. From Phase 5 it also keeps the candles: minute partitions, Coinbase's own minutes every 5 minutes, roll-ups every minute, sparklines hourly, and on the first run with `MARKET_FEED=live` the history (a month of hours, every day since each coin was listed: a few minutes of calls):
 
 ```bash
 .venv/bin/python -m app.worker
 ```
 
 Open http://127.0.0.1:8016/docs. The market needs nothing; for `/v1/me`, use **Authorize** with `demo@cryptotracker.app` as the username and `DEMO_USER_PASSWORD` as the password.
+
+A chart (Phase 5): the last hour of minutes, then a year of days:
+
+```bash
+curl -s "http://127.0.0.1:8016/v1/market/coins/bitcoin/chart?range=LIVE"
+```
+
+```bash
+curl -s "http://127.0.0.1:8016/v1/market/coins/bitcoin/chart?range=1Y"
+```
 
 Watch the market's batches arrive:
 
@@ -155,13 +167,14 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–4)
+## API (Phases 1–5)
 
 | Call | Login | What |
 | --- | --- | --- |
 | `GET /v1/market/coins` | no | every listed coin by rank, each with its latest `quote` (or `null`); ETag / 304; `public, max-age=5` |
 | `GET /v1/market/coins/{id}` | no | one coin, listed or not; 404 `NOT_FOUND` |
 | `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2). Every quote has `source` and `stale` (Phase 3) |
+| `GET /v1/market/coins/{id}/chart?range=` | no | history (Phase 5): `LIVE` (last hour, 1 min), `1D` (5 min), `7D` (1 h), `1M` (4 h), `1Y` (1 day), `ALL`; closed buckets only, ≤ 366 points, `nextUpdateAt`; ETag / 304, `max-age` ≤ 60 |
 | `GET /v1/ws` (WebSocket) | no | the live stream (Phase 4): `subscribe {coins, throttleMs}` → `snapshot`, then `quotes` at the phone's pace; [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) |
 | `POST /v1/auth/register` | no | `{name, email, password}` → 201 (`EMAIL_TAKEN`, 10/min per IP) |
 | `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email) |
@@ -202,7 +215,7 @@ app/
     http.py                    one way to build an HTTP client: User-Agent, timeout, certifi
     rate_limit.py              a token bucket in Redis shared by every process (+ "blocked until" on 429)
     coingecko.py               /coins/markets and /simple/price; floats parsed as Decimal
-    coinbase.py                Coinbase's product list and one product's last trade (REST)
+    coinbase.py                Coinbase's product list, one product's last trade, its candles (REST)
   market/                      the live market, shared by the ingester (writes) and the API (reads)
     ticks.py                   Tick + the MarketFeed interface
     simulated_feed.py          the apps' random walk, ported from Android
@@ -214,11 +227,15 @@ app/
     state.py                   MarketState: latest quote per coin, conflation, primary/fallback,
                                the bad-tick filter, 15 s re-sends
     snapshot.py                Redis: the snapshot, the seq, the term (fencing), the batch channel (Lua)
+    candles.py                 Phase 5, pure: buckets, the minute builder and its merge rule, the
+                               exchanges' candle formats, the chart ranges and windows
   ingester/                    the `ingester` process: python -m app.ingester
     leader.py                  who leads: the advisory lock, the blocked standby, the term, the watchdog
     engine.py                  what the leader does: feed -> state -> Redis (250 ms) + PostgreSQL (5 s)
     feeds.py                   which feeds to run (MARKET_FEED): simulated, or Coinbase + CoinGecko
     quote_store.py             the leader's PostgreSQL reads and its never-backwards upsert
+    candle_store.py            the leader's minute upsert (the merge rule in SQL), the 24 h reference,
+                               the partition guard (Phase 5)
     __main__.py                standby -> leader -> standby, signals
   stream/                      GET /v1/ws, the live stream to the apps (Phase 4)
     protocol.py                the messages, close codes and parsing rules (pure)
@@ -227,11 +244,14 @@ app/
     session.py                 one phone: a receiver, a sender (the only writer: pace, heartbeat,
                                slow consumer, max age), the limits
   worker/                      the `worker` process: python -m app.worker (arq, Phase 3)
-    __init__.py                the jobs and their schedule: catalogue every 5 min, sources every 30 min
+    __init__.py                the jobs and their schedule: catalogue every 5 min, sources every 30 min;
+                               candles: partitions daily, sync every 5 min, roll-ups every minute,
+                               sparklines hourly (Phase 5)
   models/
     base.py                    Base, naming convention, Money = NUMERIC(38, 18)
     coin.py                    coins (text ids, never deleted, + market_data_at) + quotes_latest (+ seq,
                                received_at) + coin_sources (Phase 3) + the term sequence
+    candle.py                  candles_1m (partitioned by day), candles_1h, candles_1d, candle_sync (Phase 5)
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
@@ -243,6 +263,10 @@ app/
     market_seed.py             load + check the seed, insert what's missing
     catalogue_refresh.py       CoinGecko -> coins: renames by id, the last good data kept (Phase 3)
     sources_refresh.py         Coinbase's products -> coin_sources; a human's "off" sticks (Phase 3)
+    candle_partitions.py       the minute partitions: created ahead, dropped after 14 days (Phase 5)
+    candle_sync.py             the exchanges' minutes (final), first-run history, CoinGecko fills,
+                               roll-ups, sparklines, cache generations (Phase 5)
+    chart_service.py           charts: one GROUP BY, cached in Redis until the next bucket (Phase 5)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
@@ -251,6 +275,7 @@ scripts/
   measure_ingester.py          Phase 2: CPU per tick rate, takeover silence
   measure_feed.py              Phase 3: the real market's lag, sources, CPU, CoinGecko calls
   measure_stream.py            Phase 4: thousands of phones: age at the phone, memory, CPU, storms
+  measure_candles.py           Phase 5: a million candles: chart build vs cached, pruning, writes, roll-ups
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -260,6 +285,9 @@ tests/
   test_coinbase_feed.py        the recording replayed + a fake exchange that drops, goes silent, loses trades
   test_coingecko.py, test_catalogue_refresh.py, test_live_market.py (the engine with both fakes)
   test_live_upstreams.py       the real services, only with LIVE_TESTS=1
+  test_candles.py              Phase 5, pure: buckets, the merge rule (Hypothesis), formats, windows
+  test_candle_store.py, test_candle_sync.py   the leader's writes; the worker's jobs against fake exchanges
+  test_charts.py               every range, the cache and its generations, single flight, Redis down
   test_stream_protocol.py, test_stream_hub.py
   test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
                                a slow consumer, the drain, the 7 stream contract fixtures
@@ -369,6 +397,16 @@ Measured (dev server, a client on the same Mac, warm):
 - **The drain runs before uvicorn's shutdown,** because uvicorn closes WebSockets itself (measured: 1,383 reconnects in one second without this, 245 with it).
 - **Compression stays on:** 9× fewer bytes for phones, for ~40 KB of memory per connection.
 
+**Phase 5: candles and charts**
+- **Candles from the prices the market accepted,** built in the leader's memory and written every 5 s: one upsert of ~32 rows, whatever the trade rate. Partial minutes MERGE (earlier open, later close, max, min, sum), so writes in any order give the same candle.
+- **Provisional, then final:** every 5 minutes Coinbase's own minutes replace ours (its ticker channel batches trades under load) and fill any gap. The leader never changes a final minute. Measured live: our close matched the exchange's in 100 % of minutes, our open in 94 %.
+- **Minutes in daily partitions, 14 days;** hours and days in plain tables, forever. Partitions are created ahead by the worker AND checked by the leader before writing a new day: a failed INSERT would cost it the leadership.
+- **Roll-ups recompute a sliding window,** idempotent, reporting only rows that really changed (`IS DISTINCT FROM`).
+- **First-run history** from Coinbase (hours for a month, every day since listing) and CoinGecko (its 365 days), resumable within a time budget, four coins at a time, under a rate budget shared through Redis, one run at a time (an advisory lock). Only with the real market.
+- **Charts show closed buckets only** and are cached until the next one closes (`nextUpdateAt`), with per-table cache **generations** for when the past changes. ALL's buckets end at yesterday's midnight.
+- **One 24 h change for every source:** our own price 24 hours ago, from the minute candles.
+- **Sparklines from our hourly candles** once a week of them exists; CoinGecko's stops overwriting them (`sparkline_source`).
+
 ---
 
 ## Exercises
@@ -422,3 +460,16 @@ Measured (dev server, a client on the same Mac, warm):
 38. Run `measure_stream` with `--deflate on` and `--deflate off`. Is 41 KB per phone worth 15 MB → 1.6 MB an hour? At what number of phones would you change your mind?
 39. Send 25 pings as fast as you can. Which close code do you get, and what should an app do after it?
 40. Why does `quotes` carry the hub's `seq` and not the seq of the batch that last moved one of the phone's coins? What does a phone know after receiving seq S?
+
+**Phase 5**
+
+41. Run the ingester for 3 minutes, then `SELECT * FROM candles_1m ORDER BY bucket_start DESC LIMIT 5;`. Why do `open_at` and `close_at` exist, and which rule uses them?
+42. In `save_candles`, replace the `case(...)` for `open` with `new.open`. Which test fails, and what would a takeover do to a chart?
+43. `EXPLAIN SELECT * FROM candles_1m WHERE coin_id = 'bitcoin' AND bucket_start >= now() - interval '1 day';` How many partitions does it open? Now try `WHERE bucket_start::date = current_date`: why can't the planner prune?
+44. Drop tomorrow's partition, then wait for midnight UTC with the ingester running (or move the frozen clock in a test). Who creates it, and what would happen if nobody did?
+45. With `MARKET_FEED=live`, run the worker and read its "Candle sync" lines. How many minutes were filled, quiet, corrected and confirmed? Why are there corrections at all, and why is a quiet minute not a gap?
+46. Ask for `range=1D` twice. Compare `nextUpdateAt` with `Cache-Control: max-age`. What happens in Redis (`redis-cli -n 1 ttl ct:chart:bitcoin:1D`)?
+47. `redis-cli -n 1 incr ct:candles:gen:1m:bitcoin` then ask for `LIVE` and `7D`. Which one is rebuilt, and why only that one?
+48. Fire 100 requests for the same expired chart at once. How many `date_bin` queries reach PostgreSQL from one process, and from two?
+49. Compare Bitcoin's `change24hPct` with Coinbase's own `open_24h` (`curl https://api.exchange.coinbase.com/products/BTC-USD/stats`). Why might they differ by a little, and which one is the same for every source?
+50. Why is the ALL chart's last bucket anchored to yesterday instead of to a fixed origin? Draw both for a coin listed 300 days ago.

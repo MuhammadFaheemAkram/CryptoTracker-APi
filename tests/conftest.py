@@ -26,7 +26,7 @@ Fixtures:
 """
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -40,6 +40,7 @@ from app.core.redis_client import close_redis, get_redis
 from app.core.security import hash_password
 from app.main import app
 from app.models import Base, User
+from app.services.candle_partitions import create_missing_partitions
 from app.services.market_seed import seed_market
 from app.services.market_view import market_view
 
@@ -62,6 +63,17 @@ API = "/v1"
 FROZEN_NOW = datetime(2026, 12, 13, 12, 0, 30, tzinfo=UTC)
 
 
+def test_partition_days() -> list:
+    """The frozen clock's day, 20 days back and 5 ahead; and today's real date (live-server tests)."""
+    days = set()
+    for offset in range(-20, 6):
+        days.add(FROZEN_NOW.date() + timedelta(days=offset))
+    today = datetime.now(UTC).date()
+    for offset in range(-2, 3):
+        days.add(today + timedelta(days=offset))
+    return sorted(days)
+
+
 async def shared_password_hash() -> str:
     """One Argon2 hash for every test user (hashing costs ~40 ms each)."""
     global _test_password_hash
@@ -76,6 +88,11 @@ async def create_test_tables():
     async with test_engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
         await connection.run_sync(Base.metadata.create_all)
+    # Phase 5: the minute candles' daily partitions around the frozen clock
+    # (the migration and create_all make none: app/services/candle_partitions.py).
+    async with TestSessionLocal() as session:
+        await create_missing_partitions(session, test_partition_days())
+        await session.commit()
     yield
     async with test_engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
@@ -116,7 +133,10 @@ async def clean_tables():
     yield
     async with test_engine.begin() as connection:
         await connection.execute(
-            text("TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest, coin_sources RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE users, refresh_tokens, rate_limit_counters, coins, quotes_latest, coin_sources, "
+                "candles_1m, candles_1h, candles_1d, candle_sync RESTART IDENTITY CASCADE"
+            )
         )
     await get_redis().flushdb()
     await close_redis()  # each test's event loop gets its own connections

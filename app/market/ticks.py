@@ -28,6 +28,10 @@ is_repeat (Phase 3): the source says "NO new trade since; the last price still
 stands" (Coinbase's heartbeat, every second, for a coin nobody traded). A
 repeat never MOVES a price: it only proves the price we hold is still
 current, so its age stays honest (a quiet coin is not a stale one).
+
+size (Phase 5): how much changed hands in this trade (0.0042 BTC), when the
+source says (Coinbase's ticker `last_size`). It becomes the minute candle's
+volume. Polled prices and the simulated market have none: a price, not a trade.
 """
 
 from collections.abc import AsyncIterator
@@ -45,6 +49,7 @@ class Tick:
     source: str  # "simulated", "coinbase", "coingecko"
     open_24h: Decimal | None = None  # the price 24 hours ago, when the source knows it
     is_repeat: bool = False  # "no new trade since": confirms the price, never moves it
+    size: Decimal | None = None  # the trade's size in the coin itself, when the source says
 
 
 class MarketFeed(Protocol):

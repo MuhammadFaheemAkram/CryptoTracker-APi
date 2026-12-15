@@ -7,6 +7,13 @@ THE WORKER (Phase 3): scheduled background jobs, with arq.
     every 30 min (and at start)   refresh_sources_job     Coinbase's products -> coin_sources
     after a rename                refresh_sources_job     at once (the new symbol may be on Coinbase)
 
+    Phase 5, candles (app/services/candle_sync.py):
+    daily 00:05 (and at start)    maintain_candles_job    minute partitions: create ahead, drop old
+    every 5 min (and at start)    sync_candles_job        the exchanges' minutes (final), first-run
+                                                          history, CoinGecko's hours and days
+    every minute                  rollup_candles_job      the last 3 hours from minutes, 2 days from hours
+    hourly at :02 (and at start)  sparklines_job          7-day sparklines from hourly candles
+
 WHY A THIRD PROCESS
 The API answers requests; the ingester leads the market. A slow CoinGecko
 call must delay neither, and neither should restart because of it. arq runs
@@ -26,13 +33,17 @@ import logging
 from arq import cron
 from arq.connections import RedisSettings
 
+from app.core import clock
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.redis_client import make_redis
-from app.integrations.coinbase import CoinbaseError, fetch_products
+from app.integrations.coinbase import CoinbaseCandles, CoinbaseError, fetch_products
 from app.integrations.coingecko import CoinGeckoClient, CoinGeckoError
 from app.integrations.http import make_http_client
 from app.integrations.rate_limit import SharedBucket
+from app.market.candles import backfill_enabled
+from app.services.candle_partitions import maintain_partitions
+from app.services.candle_sync import bump_generations, refresh_sparklines, rollup_recent, sync_candles
 from app.services.catalogue_refresh import refresh_catalogue
 from app.services.sources_refresh import refresh_sources
 
@@ -49,10 +60,16 @@ def make_coingecko_client(redis, transport=None) -> CoinGeckoClient:
     return CoinGeckoClient(http, bucket, api_key)
 
 
+def make_coinbase_candles(redis, http) -> CoinbaseCandles:
+    """Coinbase's REST candles with the shared budget (Phase 5)."""
+    return CoinbaseCandles(http, SharedBucket(redis, "coinbase_rest", settings.coinbase_rest_calls_per_minute))
+
+
 async def startup(ctx: dict) -> None:
     ctx["app_redis"] = make_redis(timeout_seconds=2.0)
     ctx["coingecko"] = make_coingecko_client(ctx["app_redis"])
     ctx["coinbase_http"] = make_http_client(settings.coinbase_rest_url)
+    ctx["coinbase_candles"] = make_coinbase_candles(ctx["app_redis"], ctx["coinbase_http"])
     logger.info("Worker started (CoinGecko key: %s).", "yes" if settings.coingecko_api_key else "no, keyless")
 
 
@@ -88,6 +105,39 @@ async def refresh_sources_job(ctx: dict) -> str:
     return str(report)
 
 
+async def maintain_candles_job(ctx: dict) -> str:
+    async with SessionLocal() as db:
+        created, dropped = await maintain_partitions(db, clock.utc_now().date())
+        await db.commit()
+    return f"{len(created)} partitions created, {len(dropped)} dropped"
+
+
+async def sync_candles_job(ctx: dict) -> str:
+    if not backfill_enabled():
+        return "skipped: the simulated market has no exchange history (CANDLE_BACKFILL=true to force)"
+    report = await sync_candles(SessionLocal, ctx["coinbase_candles"], ctx["coingecko"], clock.utc_now(),
+                                settings.candle_sync_budget_seconds, settings.candle_sync_concurrency)
+    await bump_generations(ctx["app_redis"], report.changed)
+    if report.errors:
+        logger.warning("Candle sync: %s.", report)
+    else:
+        logger.info("Candle sync: %s.", report)
+    return str(report)
+
+
+async def rollup_candles_job(ctx: dict) -> str:
+    async with SessionLocal() as db:
+        changed = await rollup_recent(db, clock.utc_now())
+    await bump_generations(ctx["app_redis"], changed)
+    return f"{len(changed['1h'])} coins' hours, {len(changed['1d'])} coins' days changed"
+
+
+async def sparklines_job(ctx: dict) -> str:
+    async with SessionLocal() as db:
+        updated = await refresh_sparklines(db, clock.utc_now())
+    return f"{updated} sparklines from candles"
+
+
 def every_n_minutes(n: int, offset: int = 0) -> set[int]:
     minutes = set()
     for minute in range(offset % n, 60, n):
@@ -96,10 +146,19 @@ def every_n_minutes(n: int, offset: int = 0) -> set[int]:
 
 
 class WorkerSettings:
-    functions = [refresh_catalogue_job, refresh_sources_job]
+    functions = [refresh_catalogue_job, refresh_sources_job, maintain_candles_job, sync_candles_job,
+                 rollup_candles_job, sparklines_job]
     cron_jobs = [
         cron(refresh_catalogue_job, minute=every_n_minutes(settings.catalogue_refresh_minutes), run_at_startup=True),
         cron(refresh_sources_job, minute={7, 37}, run_at_startup=True),
+        cron(maintain_candles_job, hour={0}, minute={5}, run_at_startup=True),
+        # Offset by 1 minute from the 5-minute marks: the catalogue refresh
+        # shares CoinGecko's budget.
+        cron(sync_candles_job, minute=every_n_minutes(5, offset=1), run_at_startup=True),
+        # 10 s past the minute: the leader's last write of the minute that
+        # just closed (every 5 s) is in by then.
+        cron(rollup_candles_job, second={10}),
+        cron(sparklines_job, minute={2}, run_at_startup=True),
     ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     on_startup = startup

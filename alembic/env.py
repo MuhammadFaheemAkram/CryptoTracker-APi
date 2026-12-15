@@ -32,6 +32,7 @@ from alembic import context
 # CUSTOMIZED: our settings and ALL models (importing app.models registers every table).
 from app.core.config import settings
 from app.models import Base
+from app.services.candle_partitions import is_minute_partition
 
 config = context.config
 
@@ -45,11 +46,25 @@ target_metadata = Base.metadata
 DATABASE_URL = settings.database_url
 
 
+def include_object(object_, name, type_, reflected, compare_to) -> bool:
+    """
+    CUSTOMIZED (Phase 5): the minute candles' daily partitions
+    (candles_1m_20261215 ...) are created and dropped by the worker
+    (app/services/candle_partitions.py), not by migrations. Autogenerate
+    would otherwise see them as "tables the models don't have" and offer to
+    drop them.
+    """
+    if type_ == "table" and reflected and compare_to is None and is_minute_partition(name):
+        return False
+    return True
+
+
 def run_migrations_offline() -> None:
     """`alembic upgrade head --sql`: print the SQL instead of running it (no connection)."""
     context.configure(
         url=DATABASE_URL,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -62,6 +77,7 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        include_object=include_object,
         compare_type=True,  # CUSTOMIZED: also detect column TYPE changes
     )
     with context.begin_transaction():

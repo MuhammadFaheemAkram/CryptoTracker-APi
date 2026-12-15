@@ -4,6 +4,7 @@ The public market (under /v1, NO login):
     GET /v1/market/coins        every listed coin + its latest price, by rank
     GET /v1/market/coins/{id}   one coin
     GET /v1/market/quotes       the live snapshot: prices only, with its seq (Phase 2)
+    GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL   history (Phase 5)
 
 All three answer with:
     ETag: "<mk|mq>-<hash of the body>"      a 304 when If-None-Match matches
@@ -30,16 +31,17 @@ the gzip bytes and the ETag "mk-…-gzip".
 Android: OkHttp's Cache and iOS's URLCache honour both headers by themselves.
 """
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Path, Request
+from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-from app.api.deps import MarketServiceDep
+from app.api.deps import ChartServiceDep, MarketServiceDep
+from app.core import clock
 from app.api.openapi_errors import errors
 from app.core.config import settings
 from app.core.http_cache import accepts_gzip, content_etag, if_none_match_matches, not_modified
-from app.schemas import MarketCoinResponse, MarketCoinsResponse, MarketQuotesResponse
+from app.schemas import MarketChartResponse, MarketCoinResponse, MarketCoinsResponse, MarketQuotesResponse
 from app.services.market_view import Document
 
 router = APIRouter(prefix="/market", tags=["Market"])
@@ -110,3 +112,27 @@ async def get_coin(coin_id: CoinId, request: Request, service: MarketServiceDep)
     """One coin by id, listed or not (a coin you hold must still have a name). **404** `NOT_FOUND`."""
     body = await service.coin(coin_id)
     return cacheable_json(request, body)
+
+
+ChartRangeName = Literal["LIVE", "1D", "7D", "1M", "1Y", "ALL"]
+
+
+@router.get("/coins/{coin_id}/chart", response_model=MarketChartResponse, responses={**NOT_MODIFIED, **errors(404)})
+async def coin_chart(
+    coin_id: CoinId,
+    request: Request,
+    service: ChartServiceDep,
+    chart_range: Annotated[ChartRangeName, Query(alias="range", description="LIVE (last hour of minutes), 1D, 7D, 1M, 1Y or ALL.")] = "1D",
+):
+    """
+    A coin's price history for one range (Phase 5): closed buckets only, at
+    most 366 points, oldest first. `nextUpdateAt` says when the next bucket
+    appears. Delisted coins keep their history. **404** `NOT_FOUND`.
+
+    Cached until the next bucket closes; `Cache-Control: max-age` is at most
+    60 s (then the phone revalidates with its ETag and usually gets a 304).
+    """
+    document, next_update_at = await service.chart(coin_id, chart_range)
+    seconds_left = int((next_update_at - clock.utc_now()).total_seconds())
+    max_age = max(0, min(settings.chart_max_age_seconds, seconds_left))
+    return ready_made(request, document, max_age)

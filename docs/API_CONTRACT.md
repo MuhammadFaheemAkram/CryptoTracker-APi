@@ -120,6 +120,34 @@ Headers: `ETag: "mq-…"` (304 with `If-None-Match`) and `Cache-Control: public,
 
 One coin, **listed or not** (a coin you hold must still have a name after it's delisted). Same coin shape, wrapped: `{"currency": "USD", "coin": {…}}`. Fixture: [`market_coin_v1.json`](../tests/fixtures/contract/market_coin_v1.json). Unknown id → `404 NOT_FOUND`; an id longer than 64 characters → `422`.
 
+### `GET /v1/market/coins/{id}/chart?range=…` (Phase 5)
+
+A coin's price history for one range: **closed buckets only**, oldest first, at most 366 points. Fixture: [`market_chart_v1.json`](../tests/fixtures/contract/market_chart_v1.json).
+
+| `range` | Covers | `resolution` (bucket) | Points |
+| --- | --- | --- | --- |
+| `LIVE` | the last hour | `1m` | ≤ 60 |
+| `1D` (default) | 24 hours | `5m` | ≤ 288 |
+| `7D` | 7 days | `1h` | ≤ 168 |
+| `1M` | 30 days | `4h` | ≤ 180 |
+| `1Y` | 365 days | `1d` | ≤ 365 |
+| `ALL` | since the coin's first day | `1d`, `2d`, `7d`, `14d` or `30d`: the smallest that fits 366 points | ≤ 366 |
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `coinId`, `currency`, `range`, `resolution` | text | As above. `currency` is always `USD` for now. |
+| `from` / `to` | time | The first bucket's start (included) and the last closed bucket's end (excluded). |
+| `nextUpdateAt` | time | When the next bucket will be in the chart. Asking before then returns the same chart (and a `304` with the ETag). |
+| `points[].time` | time | The bucket's **start**. |
+| `points[].open/high/low/close` | text | Money, as everywhere. A line chart draws `close`. |
+| `points[].volume` | text or null | How much traded, in the coin itself. `null` when the source doesn't report sizes (CoinGecko-only coins, the simulated market). |
+
+- A bucket in which nothing traded is either **absent** or present as a **flat point with `volume` "0"** (open = high = low = close = the last price; Coinbase reports quiet minutes this way). Never draw a drop to 0: draw a line across, or leave a gap.
+- **The last point is up to one bucket old** (up to 5 minutes for 1D, a day for 1Y). Append the live price from the stream after it, as the apps' live chart already does.
+- Unknown coin: `404 NOT_FOUND`. A range not in the table (`1d` in lower case included): `422`. A delisted coin keeps its history.
+- `Cache-Control: public, max-age` is at most 60 s and never past `nextUpdateAt`; then revalidate with `If-None-Match`.
+- History may get **better** without a new bucket: the server replaces its own minutes with the exchange's every 5 minutes, and fills history on a new server's first run. A refetch after `nextUpdateAt` picks that up.
+
 ### `GET /v1/ws`: the live stream (Phase 4, WebSocket)
 
 Live prices for the coins on screen, at the phone's pace (1 s / 2 s / 5 s), with a snapshot on every subscribe and `stale` pushed. No login. Everything is in [docs/STREAM_PROTOCOL.md](STREAM_PROTOCOL.md): messages, errors, close codes and what the phone does after each, limits, reconnecting. Fixtures, one per message type: [`stream_hello_v1.json`](../tests/fixtures/contract/stream_hello_v1.json), [`stream_snapshot_v1.json`](../tests/fixtures/contract/stream_snapshot_v1.json), [`stream_quotes_v1.json`](../tests/fixtures/contract/stream_quotes_v1.json), [`stream_heartbeat_v1.json`](../tests/fixtures/contract/stream_heartbeat_v1.json), [`stream_error_v1.json`](../tests/fixtures/contract/stream_error_v1.json), [`stream_pong_v1.json`](../tests/fixtures/contract/stream_pong_v1.json), [`stream_closing_v1.json`](../tests/fixtures/contract/stream_closing_v1.json) (kept equal to a real session by `tests/test_stream_live.py`).
@@ -148,8 +176,9 @@ Token fields are snake_case (the OAuth2 standard names them). Access tokens last
 ## For the app phases (7A)
 
 - Decode money with an exact type: `BigDecimal(text)` / `Decimal(string: text)`. Android's domain keeps `Double` for drawing; convert there, not in the DTO.
-- Test the DTOs against all five fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
+- Test the DTOs against all the fixtures, including `market_coins_future.json` (unknown fields, every nullable field null).
 - The apps' existing seed DTOs are snake_case and flat (`current_price`); the server's are camelCase with a nested `quote`. New DTOs, same mappers' job: `toCoin()` and `toQuote()`.
 - `stale` (Phase 3): decode it with a default of `false`, so older fixtures still decode, and show a stale price as old rather than live.
+- Charts (Phase 5): decode `market_chart_v1.json`, including its `null` volume. The Live chart starts from `range=LIVE` and then appends stream quotes; 1D / 7D / 1M / 1Y replace today's seed-based `7D` view.
 - The stream (Phase 4): decode its seven message types from the `stream_*_v1.json` fixtures; ignore unknown `type`s and fields. Snapshot replaces, quotes apply. Paused = `unsubscribe`.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

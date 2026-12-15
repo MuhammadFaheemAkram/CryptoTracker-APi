@@ -25,9 +25,13 @@ import asyncio
 import logging
 import signal
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.redis_client import make_redis
+from app.core.database import create_db_engine
+from app.ingester.candle_store import PartitionGuard
 from app.ingester.engine import MarketEngine
 from app.ingester.feeds import LiveClients, make_feed_factory, open_live_clients, primary_sources_for_settings
 from app.ingester.leader import LeaderLock, LeadershipLost
@@ -46,6 +50,10 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
     if settings.market_feed == "live":
         live = open_live_clients(redis)
     feed_factory = make_feed_factory(live)
+    # Phase 5: a small pool of its own for the minute partitions' DDL (never
+    # the leader's connection: app/ingester/candle_store.py says why).
+    ddl_engine = create_db_engine(database_url or settings.database_url, pool_size=1, max_overflow=1)
+    partition_guard = PartitionGuard(async_sessionmaker(bind=ddl_engine, expire_on_commit=False))
     try:
         while not stop.is_set():
             # Wait for the lock OR the stop signal, whichever comes first.
@@ -67,6 +75,7 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                 check_interval_seconds=settings.lock_check_seconds,
                 primary_sources=primary_sources_for_settings,
                 catalogue_check_seconds=settings.catalogue_check_seconds,
+                partition_guard=partition_guard,
             )
             try:
                 await engine.run(stop)
@@ -76,6 +85,7 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                 await lock.release()
     finally:
         await lock.close()
+        await ddl_engine.dispose()
         if live is not None:
             await live.aclose()
         await redis.aclose()

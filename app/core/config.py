@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.4.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.5.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -192,6 +192,38 @@ class Settings(BaseSettings):
     stream_messages_burst: int = Field(default=20, ge=1)
     stream_messages_per_second: float = Field(default=1.0, gt=0)
     stream_max_coins: int = Field(default=250, ge=1)
+
+    # --- Candles and charts (Phase 5, app/market/candles.py) ---
+    # Minute candles are kept this many days (daily partitions; older ones
+    # are dropped by the worker). Charts of 7 days and more read hours and
+    # days, which are kept forever (a few hundred thousand small rows).
+    candle_minute_retention_days: int = Field(default=14, ge=2, le=90)
+    # Daily partitions created ahead of time (an INSERT into a day with no
+    # partition fails, and the leader would step down).
+    candle_partition_days_ahead: int = Field(default=3, ge=1, le=30)
+    # History from the exchanges (Coinbase's REST candles, CoinGecko's market
+    # chart): None = only with the real market (MARKET_FEED=live). The
+    # simulated market's prices aren't today's, so real history in front of
+    # them would draw a cliff.
+    candle_backfill: bool | None = None
+    # How far back the first run fetches each resolution.
+    candle_backfill_minutes_hours: int = Field(default=24, ge=1, le=24 * 14)
+    candle_backfill_hours_days: int = Field(default=31, ge=1, le=365)
+    # Coinbase's public REST limit is ~10 requests/s per IP: we stay at half,
+    # shared by every process through Redis (as CoinGecko's budget).
+    coinbase_rest_calls_per_minute: int = Field(default=300, ge=1, le=600)
+    # One sync run's time budget: a long catch-up continues at the next run.
+    candle_sync_budget_seconds: float = Field(default=90, ge=1, le=600)
+    # Coins synced at the same time: Coinbase answers a candles call in 2-4 s.
+    candle_sync_concurrency: int = Field(default=4, ge=1, le=16)
+    # How long after a bucket ends before a chart shows it: the ingester
+    # writes minutes every persist_interval_seconds; the worker rolls up
+    # hours and days every minute.
+    chart_minute_grace_seconds: float = Field(default=8, ge=0, le=120)
+    chart_rollup_grace_seconds: float = Field(default=20, ge=0, le=600)
+    # Cache-Control max-age of a chart, at most (Redis keeps it until the
+    # next candle closes; a phone revalidates with its ETag after this).
+    chart_max_age_seconds: int = Field(default=60, ge=0, le=3600)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

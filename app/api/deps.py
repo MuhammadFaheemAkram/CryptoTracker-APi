@@ -29,7 +29,9 @@ from app.core.exceptions import UnauthorizedError
 from app.core.security import InvalidTokenError, decode_access_token
 from app.models import User
 from app.repositories import UserRepository
+from app.core.redis_client import get_redis_bytes
 from app.services import AuthService, MarketService, MeService
+from app.services.chart_service import ChartService
 from app.services.auth_service import refuse_disabled
 
 # "An AsyncSession, created by get_db()".
@@ -85,3 +87,11 @@ async def get_market_service(db: DbSession) -> MarketService:
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 MeServiceDep = Annotated[MeService, Depends(get_me_service)]
 MarketServiceDep = Annotated[MarketService, Depends(get_market_service)]
+
+
+async def get_chart_service(db: DbSession) -> ChartService:
+    """Charts (Phase 5): the database, and Redis for the cache."""
+    return ChartService(db, get_redis_bytes())
+
+
+ChartServiceDep = Annotated[ChartService, Depends(get_chart_service)]

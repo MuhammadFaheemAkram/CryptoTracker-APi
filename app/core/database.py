@@ -40,14 +40,14 @@ from app.core.config import settings
 # TIME ZONE = UTC. Every TIMESTAMPTZ the server reads comes back in UTC, and
 # the API sends it as ISO-8601 with "Z". The PHONE converts it to its own time
 # zone for display. The server never formats a time for a person.
-def create_db_engine(database_url: str) -> AsyncEngine:
+def create_db_engine(database_url: str, pool_size: int | None = None, max_overflow: int | None = None) -> AsyncEngine:
     """Engine factory shared by the app and the tests, so both behave the same."""
     return create_async_engine(
         database_url,
         echo=settings.sql_echo,
         pool_pre_ping=True,
-        pool_size=settings.db_pool_size,
-        max_overflow=settings.db_max_overflow,
+        pool_size=pool_size if pool_size is not None else settings.db_pool_size,
+        max_overflow=max_overflow if max_overflow is not None else settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout_seconds,
         connect_args={"server_settings": {"timezone": "UTC"}},
     )

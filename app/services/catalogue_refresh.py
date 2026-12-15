@@ -115,9 +115,12 @@ def apply_market_entry(coin: Coin, entry: dict) -> str | None:
             if amount is not None:
                 coin.total_supply = amount
 
+    # Phase 5: once our own hourly candles draw the sparkline, CoinGecko's
+    # is no longer written over it (it stays the fallback until then).
     sparkline = sparkline_of(entry)
-    if sparkline is not None:
+    if sparkline is not None and coin.sparkline_source != "candles":
         coin.sparkline_7d = sparkline
+        coin.sparkline_source = "coingecko"
     updated = parse_time(entry.get("last_updated"))
     if updated is not None:
         coin.market_data_at = updated

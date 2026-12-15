@@ -7,8 +7,11 @@ THE MARKET ENGINE: what the leader does while it leads.
 
       consume    async for tick in feed.ticks(): state.apply(tick)
       publish    every 250 ms: what moved -> Redis (snapshot + batch channel)
-      persist    every 5 s:    what moved -> quotes_latest
+      persist    every 5 s:    what moved -> quotes_latest, and the open
+                               minute candles -> candles_1m (Phase 5)
       watch      every 1 s:    is the advisory lock still ours?
+      reference  every 60 s:   each coin's price 24 hours ago, from the
+                               minute candles (the 24 h change, Phase 5)
       catalogue  every 60 s:   did the coins or their sources change (the
                                worker listed a coin, found a renamed symbol
                                on Coinbase)? Then the feeds are REBUILT in
@@ -42,15 +45,17 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core import clock
+from app.ingester.candle_store import PartitionGuard, load_reference_24h, save_candles
 from app.ingester.leader import LeaderLock
 from app.ingester.quote_store import CatalogueCoin, catalogue_fingerprint, load_catalogue, load_quotes, save_quotes
+from app.market.candles import CandleBuilder
 from app.market.snapshot import WriteResult, read_snapshot, write_batch
 from app.market.state import LiveQuote, MarketState
 from app.market.ticks import MarketFeed
@@ -92,6 +97,8 @@ class MarketEngine:
         now: Callable[[], datetime] | None = None,
         primary_sources: PrimarySources = no_primary_sources,
         catalogue_check_seconds: float = 60.0,
+        partition_guard: PartitionGuard | None = None,
+        reference_interval_seconds: float = 60.0,
     ):
         self.lock = lock
         self.redis = redis
@@ -102,6 +109,12 @@ class MarketEngine:
         self._now = now
         self._primary_sources = primary_sources
         self.catalogue_check_seconds = catalogue_check_seconds
+        # Phase 5: candles are built only with a partition guard (the real
+        # ingester; most engine tests leave them out).
+        self.partition_guard = partition_guard
+        self.reference_interval_seconds = reference_interval_seconds
+        self.candles: CandleBuilder | None = None
+        self.candles_written = 0
         self.state: MarketState | None = None
         self.catalogue: list[CatalogueCoin] = []
         self._fingerprint: tuple = ()
@@ -158,15 +171,27 @@ class MarketEngine:
         for coin_id, quote in quotes.items():
             if coin_id in known:
                 followed[coin_id] = quote
+        if self.partition_guard is not None:
+            self.candles = CandleBuilder()
         self.state = MarketState(
             known_coins=known,
             quotes=followed,
             last_seq=last_seq,
             primary_sources=self._primary_sources(self.catalogue),
+            candles=self.candles,
         )
         self.state.mark_all_for_publish()
         self.state.mark_all_for_persist()
+        if self.partition_guard is not None:
+            today = self.now().date()
+            await self.partition_guard.ensure({today - timedelta(days=1), today})
+            await self.refresh_reference()
         return self.state
+
+    async def refresh_reference(self) -> None:
+        """Each coin's price 24 hours ago, from candles_1m (raises LeadershipLost)."""
+        assert self.state is not None
+        self.state.set_reference_24h(await load_reference_24h(self.lock, self.now()))
 
     async def publish(self) -> WriteResult | None:
         """
@@ -197,17 +222,44 @@ class MarketEngine:
         return result
 
     async def persist(self) -> int:
-        """The coins that moved since the last save -> quotes_latest. Raises LeadershipLost."""
+        """
+        The coins that moved since the last save -> quotes_latest, then the
+        open minutes -> candles_1m. Raises LeadershipLost.
+        """
         assert self.state is not None
         batch = self.state.take_persist_batch()
-        if len(batch) == 0:
+        if len(batch) > 0:
+            try:
+                await save_quotes(self.lock, batch, self.state.last_seq)
+            except BaseException:
+                self.state.return_persist_batch(batch)
+                raise
+        await self.persist_candles()
+        return len(batch)
+
+    async def persist_candles(self) -> int:
+        """The open minutes since the last write -> candles_1m (one upsert)."""
+        if self.candles is None or self.partition_guard is None:
+            return 0
+        candles = self.candles.take()
+        if len(candles) == 0:
+            return 0
+        days = set()
+        for candle in candles:
+            days.add(candle.bucket_start.date())
+        try:
+            await self.partition_guard.ensure(days)
+        except Exception as error:  # noqa: BLE001 - a separate session: the market goes on, the minutes wait
+            self.candles.put_back(candles)
+            logger.warning("Minute candles not written: their partition couldn't be created (%s).", type(error).__name__)
             return 0
         try:
-            await save_quotes(self.lock, batch, self.state.last_seq)
+            await save_candles(self.lock, candles)
         except BaseException:
-            self.state.return_persist_batch(batch)
+            self.candles.put_back(candles)
             raise
-        return len(batch)
+        self.candles_written = self.candles_written + len(candles)
+        return len(candles)
 
     async def check_catalogue(self) -> bool:
         """
@@ -247,6 +299,8 @@ class MarketEngine:
             asyncio.create_task(self._every(self.check_interval_seconds, self.lock.check, stop), name="watch"),
             asyncio.create_task(self._every(self.catalogue_check_seconds, self.check_catalogue, stop), name="catalogue"),
         ]
+        if self.partition_guard is not None:
+            loops.append(asyncio.create_task(self._every(self.reference_interval_seconds, self.refresh_reference, stop), name="reference"))
         stopper = asyncio.create_task(stop.wait(), name="stop")
         workers = [consume] + loops
         try:
@@ -337,6 +391,11 @@ class MarketEngine:
             state.ignored_unknown, state.ignored_bad_price, state.ignored_old,
             state.ignored_future, state.ignored_fallback, state.ignored_repeat,
         )
+        if self.candles is not None:
+            logger.info(
+                "Candles: %s prices -> %s minute rows written; %s coins with a 24 h reference.",
+                self.candles.prices, self.candles_written, len(state.reference_24h),
+            )
         summary = getattr(self.feed, "summary", None)
         if summary is not None:
             logger.info("Feeds: %s.", summary())

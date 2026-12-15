@@ -177,3 +177,34 @@ A price going stale is an event no batch announces. The hub keeps a min-heap of 
 ### Compression is a trade, so measure both sides
 Per-message deflate keeps a compressor per connection, and its history makes a stream of similar JSON messages ~9× smaller (4.3 KB → 0.46 KB). The price is ~40 KB of memory and ~3–4 % of a core per 1,000 phones. For phones on mobile data, whose radio stays awake for every byte, that's worth it.
 
+
+---
+
+## Phase 5: Candles and Charts
+
+### A candle is a summary you can merge
+A minute candle (open, high, low, close, volume) sums up every trade of its minute. The leader builds it in memory and writes it every 5 s, so the same minute is written up to 12 times, and again by a new leader after a takeover. That only works if partial candles **merge**: the earlier `open_at` keeps its open, the later `close_at` keeps its close, high takes the max, low the min, volume adds up. Then the order of the writes doesn't matter, and a Hypothesis test checks it over random splits and orders. The SQL upsert is the same rule, column by column (`CASE WHEN excluded.open_at < candles_1m.open_at ...`).
+
+### Provisional, then final ("trust, but verify")
+The ingester's minutes come from Coinbase's ticker channel, which batches trades under load: the price path is right, some trades and their sizes are missing. Every 5 minutes the worker asks Coinbase for its own candles of the minutes that closed and replaces ours (`final = true`), and the leader never touches a final minute again. Measured live: our close was identical in 100 % of minutes, our open in 94 % (batching costs an occasional first trade). A minute with no trades comes back from Coinbase as a flat zero-volume candle: "quiet", not a gap. The same call fills every gap (the ingester was down, a leader change): nothing has to detect a gap first, because the exchange's answer simply has those minutes. Android analogy: an optimistic local write that the server's answer later overwrites.
+
+### Partitions by day, created before they're needed
+46,080 minute rows a day, kept 14 days. Partitioned by day, "the last 24 hours" opens 2 of 18 partitions (measured with EXPLAIN), and deleting a day is DROP TABLE, with no VACUUM. The catch: an INSERT into a day without a partition fails, and on the leader's connection any failure means "step down". So partitions are created ahead (the worker, daily), and the leader checks before writing a day it hasn't seen, on a separate session. CREATE + ATTACH instead of `PARTITION OF` keeps the parent's lock light. TrackLite taught the pattern.
+
+### Roll-ups recompute, they don't add
+Hours come from minutes, days from hours, recomputed for a sliding window every minute (`INSERT ... SELECT ... GROUP BY ... ON CONFLICT DO UPDATE ... WHERE ... IS DISTINCT FROM ...`). Recomputing is idempotent: a corrected minute, a late minute, two workers running the job at once all give the same hour. A running total would count a corrected minute twice. The `IS DISTINCT FROM` makes "nothing changed" write nothing and report nothing.
+
+### Cache until exactly when it changes
+A chart shows closed buckets only, so its content is fixed until the next bucket closes: a 1D chart can be cached ~5 minutes, a 1Y chart until tomorrow. The response says when (`nextUpdateAt`), and the Redis key expires then. When the past changes (the exchange's minutes, a filled gap, new history), the worker increments the coin's **generation** for that table, and cached charts built from an older generation stop matching. Nothing has to find and delete keys.
+
+### Two clocks are two clocks
+The cache first used Redis's `EXPIREAT` with a deadline computed by the API. The tests freeze the API's clock two days in the past, so every entry expired as it was written. Production clocks drift too, less, but enough for the same bug in milder form. Count the seconds yourself (`EXPIRE`), on one clock.
+
+### One definition of "24 h change"
+Coinbase sends `open_24h`; CoinGecko sends its own percentage over many exchanges. When CoinGecko took over during a Coinbase outage, the percentage jumped although the price didn't. With candles there's one reference for every source: our own price 24 hours ago, read every minute from `candles_1m` by the leader.
+
+### Measure the upstream, not only yourself
+The first live run fetched history one call at a time and finished a sixth of it in its 90 s budget. Coinbase answers a candles call in 2–4 s, on its side. The calls are slow, not heavy, so four coins at a time cost nothing and finish the history in one run, still inside the shared rate budget.
+
+### "Every 5 minutes" doesn't mean "one at a time"
+A scheduler starts a job on time; it doesn't wait for the previous one. arq makes each cron tick unique, but the run at startup is a different job, and a slow first run (years of history) easily lasts past the next tick. Live, two syncs overlapped and both failed creating the same bookmark. The fix has two halves: make the overlap impossible (an advisory lock: `pg_try_advisory_lock`, skip if taken) AND make the code survive it anyway (`ON CONFLICT DO NOTHING`). The lock is session-level, on a connection held for the run, so a crashed worker can't leave it stuck, which a Redis key with a guessed TTL could.

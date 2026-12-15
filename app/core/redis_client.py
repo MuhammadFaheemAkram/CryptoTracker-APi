@@ -33,11 +33,11 @@ from app.core.config import settings
 _redis: Redis | None = None
 
 
-def make_redis(timeout_seconds: float = 0.5, url: str | None = None) -> Redis:
+def make_redis(timeout_seconds: float = 0.5, url: str | None = None, decode: bool = True) -> Redis:
     """A new client. redis-py's asyncio client keeps its own connection pool."""
     return Redis.from_url(
         url or settings.redis_url,
-        decode_responses=True,
+        decode_responses=decode,
         socket_connect_timeout=timeout_seconds,
         socket_timeout=timeout_seconds,
     )
@@ -51,8 +51,26 @@ def get_redis() -> Redis:
     return _redis
 
 
+_redis_bytes: Redis | None = None
+
+
+def get_redis_bytes() -> Redis:
+    """
+    The API process's client for BINARY values (Phase 5: the charts' gzip
+    bytes). The shared client decodes every reply as UTF-8 text, which a
+    gzip body isn't.
+    """
+    global _redis_bytes
+    if _redis_bytes is None:
+        _redis_bytes = make_redis(decode=False)
+    return _redis_bytes
+
+
 async def close_redis() -> None:
-    global _redis
+    global _redis, _redis_bytes
     if _redis is not None:
         await _redis.aclose()
         _redis = None
+    if _redis_bytes is not None:
+        await _redis_bytes.aclose()
+        _redis_bytes = None

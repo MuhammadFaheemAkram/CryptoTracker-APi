@@ -91,3 +91,30 @@ class MarketQuotesResponse(CamelModel):
     currency: str
     seq: int = Field(description="The market batch this snapshot is up to date with. Only ever goes up.")
     quotes: list[CoinQuoteResponse]
+
+
+class ChartPointResponse(CamelModel):
+    """One closed bucket (a candle). Buckets in which nothing traded are absent, not zero."""
+
+    time: UtcDateTime = Field(description="The bucket's START (a 5-minute bucket 12:05 covers 12:05:00-12:09:59.999).")
+    open: DecimalText
+    high: DecimalText
+    low: DecimalText
+    close: DecimalText = Field(description="The last price of the bucket: what a line chart draws.")
+    volume: DecimalText | None = Field(description="How much traded, in the coin itself; null when the source doesn't say.")
+
+
+class MarketChartResponse(CamelModel):
+    """
+    GET /v1/market/coins/{id}/chart?range=... (Phase 5): closed buckets only,
+    oldest first. Append the live price from the stream after the last one.
+    """
+
+    coin_id: str
+    currency: str
+    range: str = Field(description="LIVE, 1D, 7D, 1M, 1Y or ALL, as asked.")
+    resolution: str = Field(description="The bucket size: `1m`, `5m`, `1h`, `4h`, `1d`, or for ALL `1d`/`2d`/`7d`/`14d`/`30d`.")
+    from_: UtcDateTime = Field(alias="from", description="The first bucket's start (included).")
+    to: UtcDateTime = Field(description="The end of the last closed bucket (excluded).")
+    next_update_at: UtcDateTime = Field(description="When the next bucket will be shown: asking before then returns the same chart.")
+    points: list[ChartPointResponse]

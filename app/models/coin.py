@@ -69,8 +69,13 @@ class Coin(TimestampMixin, Base):
 
     # Prices over the last 7 days, oldest first, for the market rows' little
     # chart. DOUBLE PRECISION, not NUMERIC: points to DRAW, never added up.
-    # A Phase 1 stand-in: Phase 5 computes it from hourly candles instead.
+    # Phase 1 took it from the apps' seed, Phase 3 from CoinGecko; Phase 5
+    # computes it from our own hourly candles (app/services/candle_sync.py).
     sparkline_7d: Mapped[list[float]] = mapped_column(ARRAY(Double), server_default=text("'{}'"))
+    # Where the sparkline came from: seed / coingecko / candles. Once it's
+    # "candles", the catalogue refresh stops writing CoinGecko's over it
+    # (otherwise the two would take turns every 5 minutes).
+    sparkline_source: Mapped[str] = mapped_column(String(20), server_default=text("'seed'"))
 
     # False = delisted: left out of the market list, still found by id.
     is_listed: Mapped[bool] = mapped_column(server_default=text("true"))

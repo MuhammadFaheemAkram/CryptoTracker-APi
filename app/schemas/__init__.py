@@ -4,20 +4,24 @@ from app.schemas.auth import MeResponse, MeUpdate, RefreshRequest, TokenResponse
 from app.schemas.errors import ErrorResponse, FieldError
 from app.schemas.health import HealthResponse, ReadyResponse
 from app.schemas.market import (
+    ChartPointResponse,
     CoinQuoteResponse,
     CoinResponse,
     MarketCoinResponse,
+    MarketChartResponse,
     MarketCoinsResponse,
     MarketQuotesResponse,
     QuoteResponse,
 )
 
 __all__ = [
+    "ChartPointResponse",
     "CoinQuoteResponse",
     "CoinResponse",
     "ErrorResponse",
     "FieldError",
     "HealthResponse",
+    "MarketChartResponse",
     "MarketCoinResponse",
     "MarketCoinsResponse",
     "MarketQuotesResponse",

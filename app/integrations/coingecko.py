@@ -5,6 +5,10 @@ COINGECKO (Phase 3): the catalogue, and prices for coins no exchange gives us.
                                              volume, supply, ATH, 7-day sparkline
     simple_prices(ids)  GET /simple/price    price + 24 h change + when, for many
                                              coins in ONE call
+    market_chart(id, days)                   prices over time (Phase 5): every
+                        GET /coins/{id}/market_chart   ~5 min for 1 day, hourly up to
+                                             90 days, daily beyond (365 days at
+                                             most without a paid plan)
 
 THE NUMBERS ARRIVE AS JSON FLOATS
 CoinGecko sends `"current_price": 3.210821887336593e-06`. json.loads would
@@ -124,6 +128,14 @@ class CoinGeckoClient:
                 raise CoinGeckoError("/coins/markets: not a list")
             result.extend(body)
         return result
+
+    async def market_chart(self, coin_id: str, days: int) -> list:
+        """[[unix ms, price], ...] for the last `days` days (CoinGecko picks the spacing)."""
+        params = {"vs_currency": "usd", "days": str(days), "precision": "full"}
+        body = await self._get(f"/coins/{coin_id}/market_chart", params)
+        if not isinstance(body, dict) or not isinstance(body.get("prices"), list):
+            raise CoinGeckoError(f"/coins/{coin_id}/market_chart: no prices")
+        return body["prices"]
 
     async def simple_prices(self, ids: list[str]) -> dict[str, dict]:
         """{coin id: {"usd": price, "usd_24h_change": pct, "last_updated_at": unix seconds}}"""
