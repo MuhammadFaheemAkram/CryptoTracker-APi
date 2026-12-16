@@ -1,0 +1,285 @@
+# ---------------------------------------------------------------------------
+# CryptoTracker: the whole system in containers (Phase 8), run for real on Colima.
+#
+#     colima start --cpu 6 --memory 8       (once per boot: the Linux VM)
+#     docker compose up --build -d          (build the image, start everything)
+#     docker compose ps                     (all healthy?)
+#     docker compose --profile demo run --rm seed     (optional: demo@cryptotracker.app)
+#     docker compose logs -f ingester worker
+#     docker compose down                   (stop; the data stays in the volumes)
+#
+#   proxy     nginx on :8096: THE door in, for REST and the WebSocket (/v1/ws),
+#             and the load balancer in front of the two API replicas
+#   api  x2   Uvicorn, ONE process each, no published port. Each holds its own
+#             phones' sockets and its own hub (one Redis subscription)
+#   ingester  x2   the market: ONE leads (PostgreSQL advisory lock), the other
+#             waits as the hot standby and takes over in ~50 ms (Phase 2)
+#   worker    arq: catalogue, sources, candles, FX, pushes (FCM), clean-ups
+#   migrate   `alembic upgrade head` once, then exits
+#   seed      (profile "demo", by hand) the 32 coins + the demo account
+#   db        PostgreSQL 18 (127.0.0.1:5456: psql)
+#   redis     Redis 8: the live market, its batches channel, alerts fired,
+#             rate limits, chart caches, arq's queue
+#   jaeger    traces: UI on http://localhost:16696
+#   prometheus   metrics: UI on http://localhost:9096 (scrapes every replica)
+#
+# TWO NETWORKS:
+#   internal  (no internet at all): every service. The API, the database and
+#             Redis can't reach the internet, and the internet can't reach them.
+#   outside   (internet): only what must talk to the world. The ingester
+#             (Coinbase, CoinGecko), the worker (CoinGecko, Coinbase REST, the
+#             ECB, FCM), and the published ports (proxy, db, jaeger, prometheus).
+#   So the chaos test can cut the exchange for the leader
+#   (`docker network disconnect cryptotracker_outside <container>`) while it
+#   keeps PostgreSQL and Redis: an exchange outage, not a crash.
+#
+# Ports differ from development (8016, 5432) so both can run side by side.
+#
+# Values in ${...} come from .env (never committed): POSTGRES_PASSWORD,
+# JWT_SECRET_KEY, DEMO_USER_PASSWORD. The Firebase key reaches ONLY the worker,
+# as a Compose secret (a read-only file at /run/secrets/firebase), never in the
+# image (.dockerignore) nor in an environment variable.
+#
+# CONNECTION BUDGET (PostgreSQL allows 100 by default):
+#   api       2 replicas x 20 pool (no overflow)         = 40
+#   ingester  2 x (the lock connection + 2 for DDL)      =  6
+#   worker    1 x 10 (8 jobs at once + the crons' own)   = 10
+#   migrate, seed, psql                                  = a few    -> ~60
+# ---------------------------------------------------------------------------
+
+x-app: &app
+  image: cryptotracker-api:local
+  pull_policy: never
+  networks: [internal]
+  environment: &app-env
+    DATABASE_URL: postgresql+asyncpg://cryptotracker_api_user:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db.internal:5432/cryptotracker_db
+    REDIS_URL: redis://redis:6379/0
+    JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env}
+    LOG_JSON: "true"
+    # The real market by default (the ingester and the worker reach the
+    # internet through `outside`). COMPOSE_MARKET_FEED=simulated for the
+    # apps' random walk, e.g. on a train.
+    MARKET_FEED: ${COMPOSE_MARKET_FEED:-live}
+    # Phase 8: spans to Jaeger, ONE TRACE IN TEN (thousands of requests a
+    # second would otherwise mean thousands of traces a second to keep).
+    OTEL_ENABLED: ${COMPOSE_OTEL_ENABLED:-true}
+    OTEL_EXPORTER_ENDPOINT: http://jaeger.internal:4318
+    OTEL_SAMPLE_RATIO: ${COMPOSE_OTEL_SAMPLE_RATIO:-0.1}
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    command:
+      - postgres
+      # pg_stat_statements: total time per query shape, the first thing to
+      # look at when the database is busy.
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      # An SSD: random reads cost about as much as sequential ones
+      # (TrackLite's finding: the default 4 is for spinning disks).
+      - -c
+      - random_page_cost=1.1
+    environment:
+      POSTGRES_USER: cryptotracker_api_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: cryptotracker_db
+    # On `outside` only for the published port (psql from this Mac). The app
+    # connects to `db.internal`, a name that exists on `internal` alone
+    # (Phase 8's chaos finding: by the plain name `db`, the ingester reached
+    # PostgreSQL over `outside`; cutting its internet cut its database and
+    # the market had no leader for 20 s).
+    networks:
+      internal:
+        aliases: [db.internal]
+      outside: {}
+    ports: ["127.0.0.1:5456:5432"]   # this Mac only
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cryptotracker_api_user -d cryptotracker_db"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    # No append-only file: everything in Redis is a COPY (the live market is
+    # rebuilt by the leader within a second, its durable copy is PostgreSQL's
+    # quotes_latest), a SIGNAL (batches, alerts fired: the outbox is in
+    # PostgreSQL) or short-lived (rate limits, caches). arq's queued jobs are
+    # the one loss on a Redis restart, and the push sweeper covers them.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  jaeger:
+    # All-in-one (collector + storage in memory + UI): fine for one machine.
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    image: jaegertracing/jaeger:2.23.0
+    networks:
+      internal:
+        aliases: [jaeger.internal]   # spans travel on `internal` (see db)
+      outside: {}
+    ports: ["127.0.0.1:16696:16686"]   # the UI; OTLP (4318) stays on `internal`
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    networks: [internal, outside]
+    ports: ["127.0.0.1:9096:9090"]
+    volumes:
+      # A directory mount (an editor that saves a new file would leave a
+      # single-file mount on the old one: DevJourney's finding).
+      - ./deploy/prometheus:/etc/prometheus:ro
+
+  migrate:
+    <<: *app
+    build: .    # only here: with `build` on every service, Compose builds the same image in parallel
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  seed:
+    <<: *app
+    # Not started by `up`: docker compose --profile demo run --rm seed
+    profiles: ["demo"]
+    environment:
+      <<: *app-env
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:?set DEMO_USER_PASSWORD in .env}
+    command: ["python", "-m", "scripts.seed_demo_data"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  api:
+    <<: *app
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    deploy:
+      replicas: 2
+    environment:
+      <<: *app-env
+      # 20 kept open, NO overflow (RoamReady's finding: with 10 + 10, every
+      # connection above 10 was closed when it came back and opened again on
+      # the next burst, each a fork + a password check in PostgreSQL).
+      DB_POOL_SIZE: "20"
+      DB_MAX_OVERFLOW: "0"
+      # Sockets per client address (Phase 6B). 50 protects the server from one
+      # misbehaving network; scripts/chaos_streams.py opens thousands from ONE
+      # container, so it runs with COMPOSE_STREAM_MAX_PER_IP=10000.
+      STREAM_MAX_CONNECTIONS_PER_IP: ${COMPOSE_STREAM_MAX_PER_IP:-50}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8016/ready', timeout=3)"]
+      interval: 5s
+      retries: 12
+    # > --timeout-graceful-shutdown 15. The sockets are drained at once
+    # (closing + "come back in 1-10 s"), then Uvicorn stops.
+    stop_grace_period: 25s
+    # A socket is an open file: 10,000 phones per replica (STREAM_MAX_CONNECTIONS).
+    ulimits:
+      nofile: 65536
+
+  ingester:
+    <<: *app
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    # Two identical containers: whichever gets the advisory lock first leads,
+    # the other blocks on it in PostgreSQL and takes over when the leader's
+    # connection ends (a clean stop, kill -9, a crashed VM).
+    deploy:
+      replicas: 2
+    command: ["python", "-m", "app.ingester"]
+    networks:
+      internal:
+        aliases: [ingester.internal]   # Prometheus scrapes this name: every replica, over `internal`
+      outside: {}                   # the exchanges, CoinGecko, FCM
+    environment:
+      <<: *app-env
+      METRICS_PORT: "9101"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # The metrics server answers when the process is alive (leader or standby).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=3)"]
+      interval: 5s
+      retries: 12
+    # SIGTERM: a leader publishes and persists its last prices, unlocks and
+    # exits (Phase 2); the standby leads ~50 ms later.
+    stop_grace_period: 15s
+
+  worker:
+    <<: *app
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    command: ["python", "-m", "app.worker"]
+    networks:
+      internal:
+        aliases: [worker.internal]   # Prometheus scrapes this name: every replica, over `internal`
+      outside: {}                   # the exchanges, CoinGecko, FCM
+    environment:
+      <<: *app-env
+      METRICS_PORT: "9101"
+      DB_POOL_SIZE: "10"
+      DB_MAX_OVERFLOW: "0"
+      # Real pushes through FCM with the key from secrets/ (Phase 7B).
+      # COMPOSE_PUSH_PROVIDER=log writes them to the log instead.
+      PUSH_PROVIDER: ${COMPOSE_PUSH_PROVIDER:-fcm}
+      FIREBASE_CREDENTIALS_FILE: /run/secrets/firebase
+    secrets: [firebase]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=3)"]
+      interval: 5s
+      retries: 12
+    # SIGTERM -> no new jobs; running ones finish (each is safe to cut short:
+    # SKIP LOCKED claims with leases, replace-not-add candle writes).
+    stop_grace_period: 20s
+
+  proxy:
+    image: nginx:1.28-alpine
+    restart: unless-stopped   # a crashed process comes back (Docker restarts it)
+    networks: [internal, outside]
+    # On every interface: a real phone on the same Wi-Fi uses http://<this Mac>:8096
+    # (the emulator: http://10.0.2.2:8096).
+    ports: ["8096:80"]
+    volumes:
+      - ./deploy/nginx:/etc/nginx/conf.d:ro
+    ulimits:
+      nofile: 65536
+    command: ["nginx", "-c", "/etc/nginx/conf.d/nginx.conf", "-g", "daemon off;"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  internal:
+    internal: true    # no route to the internet
+  outside: {}
+
+secrets:
+  firebase:
+    file: ./secrets/firebase-service-account.json
+
+volumes:
+  db-data:

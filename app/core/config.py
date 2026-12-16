@@ -289,6 +289,20 @@ class Settings(BaseSettings):
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"
     log_json: bool = False
+    # Phase 8: where the ingester and the worker serve /metrics (a small HTTP
+    # server in a thread). None = no server (development, the tests); 9101 in
+    # Docker Compose. The API serves GET /metrics on its own port instead.
+    metrics_port: int | None = Field(default=None, ge=1, le=65535)
+    # Phase 8: OpenTelemetry tracing (app/core/tracing.py). Off by default;
+    # Docker Compose turns it on with one trace in ten.
+    otel_enabled: bool = False
+    otel_exporter_endpoint: str = "http://localhost:4318"
+    otel_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+    # Phase 8: read only by docker-compose.yml (its own PostgreSQL), never by
+    # the app. Declared so .env's strict check (extra="forbid": a typo in a
+    # name is an error, not a silently ignored setting) accepts it, and a
+    # SecretStr so an error message can never print it.
+    postgres_password: SecretStr | None = None
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",

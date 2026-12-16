@@ -1,0 +1,133 @@
+# Phase 8: the alerts an operator of a live market wants, one per way it
+# fails. Prometheus evaluates them every 5 s (prometheus.yml) and shows them
+# at http://localhost:9096/alerts. (A real deployment adds Alertmanager to
+# page someone; that's one more container and a Slack or PagerDuty key.)
+#
+# Every `for:` is there so a single slow scrape or a 10-second hiccup during a
+# deploy doesn't page anyone: the condition must HOLD.
+
+groups:
+  - name: cryptotracker
+    rules:
+      # ---------------------------------------------------------------- the market
+      - alert: NoLeadingIngester
+        # Both ingesters up, neither leading: prices froze. (The standby takes
+        # over within ~2 s of a leader's death, so 30 s is a real problem.)
+        expr: sum(ct_ingester_leader) < 1
+        for: 30s
+        labels: {severity: page}
+        annotations:
+          summary: "No ingester is leading: prices are frozen for every phone."
+
+      - alert: FeedLagHigh
+        # Exchange time -> published, p99, STREAMED sources. Measured under
+        # 4,000 sockets: p50 0.23 s (half the 250 ms publish interval plus the
+        # trip from the exchange). A polled source has its own rule: a
+        # CoinGecko price is 25-30 s old when we fetch it (Phase 8's finding:
+        # one rule for both would page forever).
+        expr: histogram_quantile(0.99, sum by (le, source) (rate(ct_feed_lag_seconds_bucket{source!="coingecko"}[1m]))) > 2
+        for: 2m
+        labels: {severity: warn}
+        annotations:
+          summary: "Prices from {{ $labels.source }} reach Redis {{ $value | humanizeDuration }} after the trade (p99)."
+
+      - alert: PolledPricesOld
+        # CoinGecko's own prices refresh about every 30-60 s; much older means
+        # our polling is failing or rate-limited (the quotes then turn stale).
+        expr: histogram_quantile(0.99, sum by (le) (rate(ct_feed_lag_seconds_bucket{source="coingecko"}[5m]))) > 120
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "Polled prices are {{ $value | humanizeDuration }} old when published (p99)."
+
+      - alert: FeedReconnecting
+        # The exchange connection keeps dropping (our network, or theirs).
+        # Each reconnect replays old trades and leaves gaps; prices lag.
+        expr: sum by (feed) (increase(ct_feed_events_total{event="disconnects"}[10m])) > 5
+        labels: {severity: warn}
+        annotations:
+          summary: "The {{ $labels.feed }} feed dropped {{ $value }} times in 10 minutes."
+
+      - alert: ManyQuotesStale
+        # A fifth of the market older than its freshness limit: a feed is down
+        # and the fallback isn't covering. (One quiet coin is normal.)
+        expr: max(ct_market_quotes_stale / ct_market_coins) > 0.2
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the market is stale."
+
+      - alert: BadTicksRejected
+        # The bad-tick filter rejecting jumps a few times a minute: an
+        # exchange is sending nonsense (or the market really crashed: look).
+        expr: sum(rate(ct_ticks_total{outcome="jump_rejected"}[5m])) * 60 > 3
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $value }} price jumps a minute rejected as bad ticks."
+
+      # ---------------------------------------------------------------- the phones
+      - alert: PhonesBehind
+        # Exchange time -> this API replica's hub, p99. A slow Redis or an
+        # overloaded API process (event loop blocked) shows here first.
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(ct_hub_batch_age_seconds_bucket[1m]))) > 2
+        for: 2m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.instance }} receives prices {{ $value | humanizeDuration }} late (p99)."
+
+      - alert: HubLosingBatches
+        # Gaps mean a hub missed batches (it resyncs from the snapshot, so
+        # phones stay right) - often, it's a sick Redis connection.
+        expr: sum by (instance) (rate(ct_hub_events_total{event="gaps"}[5m])) * 60 > 1
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.instance }} misses batches: {{ $value }} gaps a minute."
+
+      - alert: ManySlowConsumers
+        # Phones closed because they stopped reading. A few is mobile life;
+        # many at once means OUR sends are slow (a full network, a blocked loop).
+        expr: sum(rate(ct_stream_closed_total{reason="slow_consumer"}[5m])) * 60 > 30
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $value }} sockets a minute closed as slow consumers."
+
+      # ---------------------------------------------------------------- alerts and pushes
+      - alert: PushesFailing
+        # FCM unreachable or refusing the key: notifications wait for retries.
+        expr: sum(rate(ct_pushes_total{outcome="retrying"}[5m])) > 0 and sum(rate(ct_pushes_total{outcome="sent"}[5m])) == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "Every push is failing: alerts fire but no phone buzzes."
+
+      - alert: PushesGivenUp
+        # A notification that expired or ran out of attempts: someone's alert
+        # never buzzed (it's still in their in-app list).
+        expr: sum(increase(ct_pushes_total{outcome=~"expired|given_up"}[15m])) > 0
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $value }} notifications were never pushed in the last 15 minutes."
+
+      - alert: FcmSlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(ct_fcm_send_seconds_bucket[5m]))) > 3
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "FCM answers in {{ $value | humanizeDuration }} (p99)."
+
+      - alert: WorkerJobFailing
+        expr: sum by (job) (increase(ct_job_failures_total[15m])) > 2
+        labels: {severity: warn}
+        annotations:
+          summary: "Worker job {{ $labels.job }} failed {{ $value }} times in 15 minutes."
+
+      # ---------------------------------------------------------------- the processes
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.job }} at {{ $labels.instance }} doesn't answer Prometheus."

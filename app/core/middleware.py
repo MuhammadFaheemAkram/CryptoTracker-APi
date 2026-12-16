@@ -32,8 +32,11 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.logging import request_id_var
+from app.core.metrics import HTTP_REQUESTS
+from app.core.tracing import current_trace_id
 
 REQUEST_ID_HEADER = "X-Request-ID"
+TRACE_ID_HEADER = "X-Trace-Id"  # Phase 8
 VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 logger = logging.getLogger("app.requests")
@@ -70,6 +73,11 @@ class RequestContextMiddleware:
                 status_code = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers[REQUEST_ID_HEADER] = request_id
+                # Phase 8: the trace's id, only when Jaeger will have it (a
+                # sampled trace): paste it in Jaeger's search box.
+                trace_id = current_trace_id()
+                if trace_id is not None:
+                    headers[TRACE_ID_HEADER] = trace_id
                 add_cache_header(path, headers)
             await send(message)
 
@@ -79,8 +87,47 @@ class RequestContextMiddleware:
             # An unexpected error: the 500 handler (app/core/exceptions.py)
             # logs the traceback and builds the response. Just log the line here.
             log_request(method, path, 500, started)
+            observe_request(scope, method, 500, started)
             raise
         log_request(method, path, status_code, started)
+        observe_request(scope, method, status_code, started)
+
+
+def route_template(scope: Scope) -> str:
+    """
+    The matched route's template with its prefix: "/v1/me/alerts/{alert_id}".
+
+    FastAPI 0.165 includes routers lazily: scope["route"] is the route as its
+    router declared it ("/me/alerts/{alert_id}"), without the "/v1" it was
+    included under. Our prefixes are plain words, so the prefix is the
+    request path's first segments: as many as the path has beyond the
+    template's own. (No route here uses {x:path}, which would break this:
+    tests/test_metrics.py checks the labels.)
+    """
+    route = scope.get("route")
+    declared = getattr(route, "path", None)
+    if not declared:
+        return "unmatched"
+    actual = scope["path"].rstrip("/").split("/")
+    own = declared.rstrip("/").split("/")
+    extra = len(actual) - len(own)
+    if extra <= 0:
+        return declared
+    prefix = "/".join(actual[:extra + 1])  # actual[0] is "" (the leading slash): ["", "v1"] -> "/v1"
+    return prefix + declared
+
+
+def observe_request(scope: Scope, method: str, status_code: int, started: float) -> None:
+    """
+    Phase 8: the request's time in ct_http_request_seconds, labelled by the
+    ROUTE TEMPLATE ("/v1/me/alerts/{alert_id}"), never the path: one label
+    value per alert id would grow Prometheus without limit (and name ids).
+    A path no route matched is "unmatched" (scanners hitting /wp-login.php).
+    """
+    template = route_template(scope)
+    if template == "/metrics":
+        return  # Prometheus's own scrapes, every 5 s: not traffic
+    HTTP_REQUESTS.labels(method, template, str(status_code)).observe(time.perf_counter() - started)
 
 
 # WHO MAY KEEP A COPY OF AN ANSWER?

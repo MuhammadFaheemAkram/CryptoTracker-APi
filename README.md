@@ -15,7 +15,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 6A committed (`2db6af1`): your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`).
 - Phase 6B committed (`1640ab2`): the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
 - Phase 7A committed (`cc9c2f6`): price alerts. Above / below a price in your own currency, or a 24 h move; one-time or repeating with a margin; checked in the leading ingester against every fresh price (3.5 µs against 100,000 alerts), fired exactly once by one conditional statement that also writes the notification; never from stale or seed prices.
-- **Phase 7B built, waiting for review:** the alert reaches the phone. Devices (installation + FCM token; login takes a shared phone over, logout stops its pushes); the notification row is the push outbox, written by the same firing statement; the ingester announces each flush on Redis (to the stream) and queues a push job (to the worker); the worker pushes through FCM (one summary for several, dead tokens forgotten, retries with backoff, a sweeper for anything lost); the stream's `auth` / `alert` messages for the open app. Live: the exchange's time → on the stream p50 287 ms, → pushed p50 355 ms; real FCM answers in p50 213 ms (the worker warms it up at start). Findings and numbers: [docs/PHASE_7B_SUMMARY.md](docs/PHASE_7B_SUMMARY.md).
+- Phase 7B committed (`479ff06`): the alert reaches the phone. Devices (installation + FCM token; login takes a shared phone over, logout stops its pushes); the notification row is the push outbox, written by the same firing statement; the ingester announces each flush on Redis (to the stream) and queues a push job (to the worker); the worker pushes through FCM (one summary for several, dead tokens forgotten, retries with backoff, a sweeper for anything lost); the stream's `auth` / `alert` messages for the open app. Live: the exchange's time → on the stream p50 287 ms, → pushed p50 355 ms; real FCM answers in p50 213 ms (the worker warms it up at start). Findings and numbers: [docs/PHASE_7B_SUMMARY.md](docs/PHASE_7B_SUMMARY.md).
+- **Phase 8A built, waiting for review:** running it like production. One image and Docker Compose (2 API replicas, 2 ingesters, the worker, nginx, PostgreSQL, Redis, Jaeger, Prometheus); metrics read at scrape time plus histograms (feed lag, a batch's age at each API, sends, FCM) and 14 alert rules; tracing from a request to its SQL, and one trace from an alert firing in the ingester through the worker to FCM. Chaos under 4,000 phones: kill -9 the leader, Redis, an API replica; cut the exchange; rolling restarts. 4,000 of 4,000 ended up to date with 0 failed connects, after two real fixes (nginx shut both replicas out after a rolling restart; cutting the internet cut the database). Findings and numbers: [docs/PHASE_8A_SUMMARY.md](docs/PHASE_8A_SUMMARY.md).
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -182,6 +183,53 @@ Logged in, also receive your alerts on it (Phase 7B): send your access token, an
 {"type": "auth", "token": "<access token>"}
 ```
 
+### Run it like production: Docker Compose (Phase 8)
+
+Everything in containers, the way it would run on a server (Colima or Docker Desktop; `colima start` after the Mac slept). `.env` needs `POSTGRES_PASSWORD` too, and the Firebase key in `secrets/firebase-service-account.json` (or `COMPOSE_PUSH_PROVIDER=log`). Build the one image:
+
+```bash
+docker compose build migrate
+```
+
+The coins and the demo account first (this starts PostgreSQL and runs the migrations), so that the worker's first run already finds the coins:
+
+```bash
+docker compose --profile demo run --rm seed
+```
+
+Then everything:
+
+```bash
+docker compose up -d
+```
+
+| What | Where |
+| --- | --- |
+| the API and the stream, through nginx | http://localhost:8096 (`ws://localhost:8096/v1/ws`) |
+| traces | http://localhost:16696 (Jaeger) |
+| metrics and alert rules | http://localhost:9096 (Prometheus: `/targets`, `/alerts`) |
+| PostgreSQL from this Mac | `localhost:5456` |
+
+`curl` through the Mac's system proxy loses headers: add `--noproxy '*'`. Which ingester leads, and what each one says:
+
+```bash
+docker compose logs ingester | grep -E "Leading|Standby|Stepped"
+```
+
+Thousands of phones on the stream, from INSIDE the Compose network (Colima's port forwarder gives up past ~4,000 connections from the Mac), and the chaos of Phase 8A: break things from another terminal while it runs (the summary's table lists what was done):
+
+```bash
+COMPOSE_STREAM_MAX_PER_IP=10000 docker compose up -d api
+```
+
+```bash
+docker run --rm --network cryptotracker-api_internal --ulimit nofile=65536:65536 -v "$PWD/scripts:/app/scripts:ro" cryptotracker-api:local python -m scripts.chaos_streams --sockets 4000 --seconds 600
+```
+
+```bash
+docker compose down
+```
+
 ### Tests
 
 ```bash
@@ -284,6 +332,8 @@ app/
     config.py                  settings from .env
     push.py                    PushMessage, the log sender and FCM (firebase-admin), what an FCM error
                                means (dead token / retry / refused) (Phase 7B, from RoamReady)
+    metrics.py                 Phase 8A: the Prometheus registry: counters read at scrape time, histograms
+    tracing.py                 Phase 8A: OpenTelemetry (from FlagKit): sampling, the trace through the queue
     database.py, exceptions.py, logging.py, rate_limit.py, security.py, clock.py, db_errors.py   (ported)
   domain/
     money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap,
@@ -327,6 +377,7 @@ app/
                                fires alerts and writes their notifications (+ the push outbox), re-arming
     announcer.py               after each flush: PUBLISH ct:alerts:fired (the stream) + queue the push
                                job (the worker); failures only counted: the sweeper covers them (Phase 7B)
+    metrics.py                 Phase 8A: the market, alerts, feeds and leadership for Prometheus (:9101)
     __main__.py                standby -> leader -> standby, signals
   stream/                      GET /v1/ws, the live stream to the apps (Phase 4)
     protocol.py                the messages, close codes and parsing rules (pure)
@@ -396,6 +447,7 @@ scripts/
   live_push.py                 Phase 7B: the three processes at live prices: stream and push latency,
                                the summary, logout (the demo account)
   check_fcm.py                 Phase 7B: does the Firebase key work (dry run, or one real push)
+  chaos_streams.py             Phase 8A: thousands of phones held while the system is broken on purpose
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -423,6 +475,15 @@ tests/
                                a slow consumer, the drain, the 7 stream contract fixtures
   test_market_seed.py, test_market_api.py, test_contract.py
   test_auth.py, test_errors_and_health.py   (ported)
+  test_metrics.py              Phase 8A: every metric moves when it should; route templates; readers
+  test_tracing.py              Phase 8A: a request's trace; the firing -> worker -> FCM trace; privacy
+  test_deploy_config.py        Phase 8A: the nginx / Compose / Prometheus rules the findings produced
+Dockerfile, .dockerignore      Phase 8A: one image for every process, non-root
+docker-compose.yml             Phase 8A: the whole system: two networks, internal-only names, budgets
+deploy/
+  nginx/nginx.conf             the front door: REST upstream + the stream's own (least_conn, max_fails=0)
+  prometheus/prometheus.yml    every replica of every process, every 5 s
+  prometheus/alerts.yml        the 14 rules: no leader, feed lag, stale market, phones behind, pushes...
 docs/
   ROADMAP.md, API_CONTRACT.md, PHASE_N_SUMMARY.md, LEARNING_NOTES.md
 ```
@@ -585,6 +646,14 @@ Measured (dev server, a client on the same Mac, warm):
 - **The stream signs in with `auth`, optional and any time,** checked once (a JWT and the account). The connection signs itself out when the token expires (`auth_expired`): a socket can't outlive its permission.
 - **Alerts on the stream are never conflated:** quotes are a state (only the latest matters), alerts are events (each one counts).
 
+**Phase 8A: running it like production**
+- **One image, every process;** the command differs. Non-root, and no `.env` or `secrets/` inside it.
+- **Two networks:** the API and Redis can't reach the internet at all; only the ingester (exchanges) and the worker (CoinGecko, FCM) can. A service on both networks is reached by a name that exists on `internal` only (`db.internal`): by the plain name, cutting the ingester's internet cut its database.
+- **The stream has its own nginx upstream** with `max_fails=0` and `least_conn`. A WebSocket probe never finishes, so a replica marked down after one refused connect was never let back (measured: 11 of 4,000 phones in after 40 s, both replicas idle).
+- **Metrics cost the price path nothing:** counters the code already kept are read at scrape time; histograms are observed once per batch or message. Labels are route templates, never paths.
+- **One trace through the queue:** the ingester puts the W3C `traceparent` in the push job's arguments, and the worker's span continues it. `alerts.fire` is always kept; everything else 1 in 10.
+- **Compression stays on:** 8.6× less traffic for about 50 KB more memory per socket (measured).
+
 ---
 
 ## Exercises
@@ -693,3 +762,14 @@ Measured (dev server, a client on the same Mac, warm):
 78. Log in on one "phone" (an installation id) as Sara and register the device, then log in as Omar with the same installation id. What happened to Sara's refresh token and her device row, and why is that the right thing on a shared phone?
 79. Drop `ix_notifications_push_due` and run `scripts/measure_push.py --history 1000000`. What does each sweep (every 5 s, forever) cost now, and why does a partial index on a column that's NULL for almost every row stay tiny?
 80. Connect to the stream, send `auth` with a token made by `create_access_token(user_id, timedelta(seconds=5))`, and wait. Which message comes, and why is the deadline kept in the event loop's clock instead of `time.time()`?
+
+**Phase 8A**
+
+81. Start the Compose stack and open Prometheus's `/targets`. How many targets are there, and on which network are their addresses? Now change `ingester.internal` back to `ingester` in `prometheus.yml`, restart Prometheus, and look again.
+82. In `nginx.conf`, point `/v1/ws` back at `upstream api` (with `max_fails=1`) and run the chaos harness with a rolling restart. Read the proxy's log: how many real errors are there, and why does nginx keep answering `no live upstreams`?
+83. Run `docker exec <an ingester> python -c "import socket; print(socket.gethostbyname('db'))"` and the same for `db.internal`. Why are they different, and which one breaks when you `docker network disconnect cryptotracker-api_outside <ingester>`?
+84. Make an alert that's already met in the Compose stack and find its trace in Jaeger (service `cryptotracker-ingester`, operation `alerts.fire`). How long did the job wait in the queue, and what took the most time?
+85. Kill the leading ingester with `colima ssh -- sudo kill -9 <pid>` (the pid from `docker inspect -f '{{.State.Pid}}'`) while the harness runs. How long until the other one leads? Now stop it with `docker stop` instead: does Docker restart it? Why not?
+86. Query `histogram_quantile(0.99, sum by (le, source) (rate(ct_feed_lag_seconds_bucket[5m])))` in Prometheus. Why is CoinGecko's number around 30 s, and why would one alert rule for both sources be wrong?
+87. Run the harness with and without `--no-compression` and compare each API replica's `process_resident_memory_bytes`. Where do the extra ~50 KB per socket go?
+88. Call `GET /v1/me/alerts/<an id>` and find its series in `/metrics` (from inside the network). Why is the label `/v1/me/alerts/{alert_id}` and not the id, and what would happen to Prometheus with ids?

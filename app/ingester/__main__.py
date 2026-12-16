@@ -33,9 +33,12 @@ from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.redis_client import make_redis
 from app.core.database import create_db_engine
+from app.core.metrics import register_reader, start_metrics_server, unregister_reader
+from app.core.tracing import instrument_engines, setup_tracing, shutdown_tracing
 from app.ingester.candle_store import PartitionGuard
 from app.ingester.alerts import AlertWatcher
 from app.ingester.announcer import AlertAnnouncer
+from app.ingester.metrics import IngesterMetrics
 from app.ingester.engine import MarketEngine
 from app.ingester.feeds import LiveClients, make_feed_factory, open_live_clients, primary_sources_for_settings
 from app.ingester.leader import LeaderLock, LeadershipLost
@@ -53,6 +56,9 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
     # Phase 7B: arq's client for the push jobs (arq pickles: no text decoding).
     queue = ArqRedis.from_url(settings.redis_url, socket_connect_timeout=REDIS_TIMEOUT_SECONDS, socket_timeout=REDIS_TIMEOUT_SECONDS)
     announcer = AlertAnnouncer(redis, queue)
+    # Phase 8: what Prometheus reads (the current engine, or none on a standby).
+    metrics = IngesterMetrics(announcer)
+    register_reader("ingester", metrics.read)
     live: LiveClients | None = None
     if settings.market_feed == "live":
         live = open_live_clients(redis)
@@ -61,6 +67,7 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
     # the leader's connection: app/ingester/candle_store.py says why).
     ddl_engine = create_db_engine(database_url or settings.database_url, pool_size=1, max_overflow=1)
     partition_guard = PartitionGuard(async_sessionmaker(bind=ddl_engine, expire_on_commit=False))
+    instrument_engines([lock.sql_engine, ddl_engine.sync_engine])  # Phase 8 (a no-op without tracing)
     try:
         while not stop.is_set():
             # Wait for the lock OR the stop signal, whichever comes first.
@@ -93,13 +100,16 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                 ),
                 alert_interval_seconds=settings.alert_interval_ms / 1000,
             )
+            metrics.engine = engine
             try:
                 await engine.run(stop)
             except (LeadershipLost, FencedError) as error:
                 logger.warning("Stepped down: %s. Back to standby.", error)
             finally:
+                metrics.engine = None
                 await lock.release()
     finally:
+        unregister_reader("ingester")  # a stopped ingester reports nothing (the tests start many)
         await lock.close()
         await ddl_engine.dispose()
         if live is not None:
@@ -111,13 +121,18 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
 
 def main() -> None:
     setup_logging(settings.log_level, settings.log_json)
+    start_metrics_server(settings.metrics_port)
+    setup_tracing("cryptotracker-ingester")
 
     async def with_signals() -> None:
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, stop.set)
         loop.add_signal_handler(signal.SIGINT, stop.set)
-        await run_ingester(stop)
+        try:
+            await run_ingester(stop)
+        finally:
+            shutdown_tracing()
 
     asyncio.run(with_signals())
 

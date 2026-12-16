@@ -55,6 +55,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from app.core.tracing import span
 from app.domain.alert_book import AlertBook, Crossings, Firing, WatchedAlert
 from app.domain.alert_messages import alert_message
 from app.ingester.alert_store import FireRequest, fire, load_alert_pages, load_changed_alerts, load_rates, rearm
@@ -218,14 +219,18 @@ class AlertWatcher:
         fired = 0
         armed = 0
         announced: list[FiredNotification] = []
-        while len(self._fired) > 0:
-            chunk = self._fired[:FIRE_CHUNK]
-            del self._fired[:FIRE_CHUNK]
-            fired = fired + await self._fire(chunk, announced)
-        if len(announced) > 0 and self.announcer is not None:
-            # After the commit (each statement commits on its own): the worker
-            # and the stream can only be told about rows that exist.
-            await self.announcer.announce(announced)
+        if len(self._fired) > 0:
+            # Phase 8: one trace per moment that fires (always kept): the
+            # statement, the announcement, and the worker's push as its child.
+            with span("alerts.fire", {"alerts.pending": len(self._fired)}):
+                while len(self._fired) > 0:
+                    chunk = self._fired[:FIRE_CHUNK]
+                    del self._fired[:FIRE_CHUNK]
+                    fired = fired + await self._fire(chunk, announced)
+                if len(announced) > 0 and self.announcer is not None:
+                    # After the commit (each statement commits on its own): the
+                    # worker and the stream can only be told about rows that exist.
+                    await self.announcer.announce(announced)
         if len(self._rearmed) > 0:
             pending = self._rearmed
             self._rearmed = []

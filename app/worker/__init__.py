@@ -40,7 +40,9 @@ Android analogy: WorkManager's PeriodicWorkRequest, with unique work names.
 """
 
 import asyncio
+import functools
 import logging
+import time
 import uuid
 
 from arq import cron
@@ -48,7 +50,9 @@ from arq.connections import RedisSettings
 
 from app.core import clock
 from app.core.config import settings
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, engine
+from app.core.metrics import JOB_FAILURES, JOB_SECONDS, PUSHES
+from app.core.tracing import setup_tracing, shutdown_tracing, traced_job
 from app.core.push import FcmPushSender, get_sender
 from app.core.redis_client import make_redis
 from app.integrations.coinbase import CoinbaseCandles, CoinbaseError, fetch_products
@@ -69,6 +73,40 @@ from app.services.sources_refresh import refresh_sources
 logger = logging.getLogger("app.worker")
 
 
+def observed_job(job):
+    """
+    Phase 8: every job's time in ct_job_seconds{job} and its failures in
+    ct_job_failures_total{job}. functools.wraps keeps the name: arq names jobs
+    and crons by the function's name, and the ingester queues "push_alerts_job".
+    """
+
+    traced = traced_job(job)  # and a span per run (app/core/tracing.py)
+
+    @functools.wraps(job)
+    async def run(ctx: dict, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return await traced(ctx, *args, **kwargs)
+        except Exception:
+            JOB_FAILURES.labels(job.__name__).inc()
+            raise
+        finally:
+            JOB_SECONDS.labels(job.__name__).observe(time.perf_counter() - started)
+
+    return run
+
+
+def count_pushes(report, expired: int = 0, given_up: int = 0) -> None:
+    """Phase 8: each delivery's outcomes into ct_pushes_total{outcome}."""
+    outcomes = {
+        "sent": report.sent, "skipped": report.skipped, "failed": report.failed, "retrying": report.retrying,
+        "expired": expired, "given_up": given_up,
+    }
+    for outcome, count in outcomes.items():
+        if count:
+            PUSHES.labels(outcome).inc(count)
+
+
 def make_coingecko_client(redis, transport=None) -> CoinGeckoClient:
     """The ONE way to build CoinGecko's client: the shared budget, the optional key."""
     api_key = None
@@ -85,6 +123,7 @@ def make_coinbase_candles(redis, http) -> CoinbaseCandles:
 
 
 async def startup(ctx: dict) -> None:
+    setup_tracing("cryptotracker-worker", [engine.sync_engine])  # Phase 8 (a no-op unless OTEL_ENABLED)
     ctx["app_redis"] = make_redis(timeout_seconds=2.0)
     ctx["coingecko"] = make_coingecko_client(ctx["app_redis"])
     ctx["coinbase_http"] = make_http_client(settings.coinbase_rest_url)
@@ -106,12 +145,14 @@ async def startup(ctx: dict) -> None:
 
 
 async def shutdown(ctx: dict) -> None:
+    shutdown_tracing()  # Phase 8: send the last spans
     await ctx["coingecko"].http.aclose()
     await ctx["coinbase_http"].aclose()
     await ctx["fx_http"].aclose()
     await ctx["app_redis"].aclose()
 
 
+@observed_job
 async def refresh_catalogue_job(ctx: dict) -> str:
     async with SessionLocal() as db:
         try:
@@ -126,6 +167,7 @@ async def refresh_catalogue_job(ctx: dict) -> str:
     return str(report)
 
 
+@observed_job
 async def refresh_sources_job(ctx: dict) -> str:
     try:
         products = await fetch_products(ctx["coinbase_http"])
@@ -138,6 +180,7 @@ async def refresh_sources_job(ctx: dict) -> str:
     return str(report)
 
 
+@observed_job
 async def maintain_candles_job(ctx: dict) -> str:
     async with SessionLocal() as db:
         created, dropped = await maintain_partitions(db, clock.utc_now().date())
@@ -145,6 +188,7 @@ async def maintain_candles_job(ctx: dict) -> str:
     return f"{len(created)} partitions created, {len(dropped)} dropped"
 
 
+@observed_job
 async def sync_candles_job(ctx: dict) -> str:
     if not backfill_enabled():
         return "skipped: the simulated market has no exchange history (CANDLE_BACKFILL=true to force)"
@@ -158,6 +202,7 @@ async def sync_candles_job(ctx: dict) -> str:
     return str(report)
 
 
+@observed_job
 async def rollup_candles_job(ctx: dict) -> str:
     async with SessionLocal() as db:
         changed = await rollup_recent(db, clock.utc_now())
@@ -165,12 +210,14 @@ async def rollup_candles_job(ctx: dict) -> str:
     return f"{len(changed['1h'])} coins' hours, {len(changed['1d'])} coins' days changed"
 
 
+@observed_job
 async def sparklines_job(ctx: dict) -> str:
     async with SessionLocal() as db:
         updated = await refresh_sparklines(db, clock.utc_now())
     return f"{updated} sparklines from candles"
 
 
+@observed_job
 async def refresh_fx_job(ctx: dict) -> str:
     """
     Hourly, whatever MARKET_FEED says: real rates are right for the simulated
@@ -190,7 +237,8 @@ async def refresh_fx_job(ctx: dict) -> str:
     return f"{added} rates added, {refixed} transactions given their final rate"
 
 
-async def push_alerts_job(ctx: dict, notification_ids: list[str]) -> str:
+@observed_job
+async def push_alerts_job(ctx: dict, notification_ids: list[str], trace_context: dict | None = None) -> str:
     """
     Queued by the ingester right after a flush committed these notifications
     (app/ingester/announcer.py). Rows the sweeper already took, or that are
@@ -202,21 +250,25 @@ async def push_alerts_job(ctx: dict, notification_ids: list[str]) -> str:
     async with SessionLocal() as db:
         claimed = await claim_by_ids(db, ids, clock.utc_now())
         report = await deliver(db, ctx["push"], claimed)
+    count_pushes(report)
     if report.notifications:
         logger.info("Pushed: %s.", report)
     return str(report)
 
 
+@observed_job
 async def sweep_pushes_job(ctx: dict) -> str:
     """The outbox's safety net (see the top): usually finds nothing."""
     async with SessionLocal() as db:
         claimed, expired, given_up = await claim_due(db, clock.utc_now())
         report = await deliver(db, ctx["push"], claimed)
+    count_pushes(report, expired, given_up)
     if report.notifications or expired or given_up:
         logger.info("Push sweep: %s; %s expired, %s given up.", report, expired, given_up)
     return f"{report}; {expired} expired, {given_up} given up"
 
 
+@observed_job
 async def prune_devices_job(ctx: dict) -> str:
     async with SessionLocal() as db:
         removed = await remove_stale_devices(db, clock.utc_now(), settings.device_stale_days)

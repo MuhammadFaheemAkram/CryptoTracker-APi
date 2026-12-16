@@ -330,3 +330,44 @@ The stream's `auth` checks the token once, but the connection can live an hour o
 
 ### State conflates, events don't
 On the same socket, quotes are state (only the newest price matters, so they're merged) and alerts are events (each one counts, in order). Mixing those up would drop alerts under load.
+
+
+---
+
+## Phase 8A: Running It Like Production
+
+### One image, many processes
+The API, the ingester, the worker, the migration and the seed are the same image with a different command. What you test is what runs, and a deploy is one build. Settings come from the environment (12-factor), secrets as files the container reads (`/run/secrets/firebase`), never baked in. Android analogy: one APK, several entry points (an Activity, a Service, a WorkManager job).
+
+### A network with no way out, and which network a name means
+`internal: true` gives the API and Redis no route to the internet at all: even a compromised API process can't send data anywhere. The subtle part: a container on two networks resolves a shared name (`db`) on EITHER one. Our ingester reached PostgreSQL over `outside`, so cutting its internet cut its database and the market lost its leader for 20 s. Names that exist on one network only (`db.internal`) make the path explicit.
+
+### nginx in front of WebSockets
+The handshake is an HTTP GET with `Upgrade: websocket`; nginx must forward `Upgrade` and `Connection` (and, in a location with its own headers, every other header again), not buffer, and keep the connection longer than the heartbeat. `resolve` re-reads Docker's DNS every 5 s, so restarted replicas are found without a reload.
+
+### A health check whose probe never finishes
+nginx's passive check (`max_fails`) marks a server down after a failure and lets it back when a probe request completes. For a WebSocket, "completes" means the phone disconnected: an hour. One refused connect per replica during a rolling restart shut both out while they sat idle. Long-lived connections get their own upstream without the passive check, and `least_conn` so new sockets fill the emptier replica.
+
+### Drain vs crash
+A planned restart says `closing` with a spread `retryMs` (4,000 phones back in 10 s, no storm). A crash just drops the socket, and the client's back-off with jitter does the spreading (2,002 phones back in 5 s). Both must work; chaos tests check both. And a crashed process needs a restart policy, or it stays dead.
+
+### Metrics: read what you already count
+A market's health is a handful of numbers: is a leader present, how late are prices (per source), how stale is the market, how old is a batch when an API gets it, how many phones were too slow, did pushes go out. The code already counted most of it for its logs; Prometheus reads those integers at each scrape (pull), so the price path pays nothing. Only distributions need a histogram, observed once per batch, never per quote per socket.
+
+### Labels are a budget
+`route="/v1/me/alerts/{alert_id}"` is one time series; `route="/v1/me/alerts/0b1c…"` is one per alert, for ever. Label by template, never by id. (FastAPI 0.165 moved where the template lives: the prefix had to be rebuilt.)
+
+### An alert says what users feel, and holds before it pages
+"No leader for 30 s", "a fifth of the market stale for 2 min", "every push failing for 5 min". `for:` keeps a deploy's blip from paging. And one threshold doesn't fit things that are normal at different scales: a streamed price is 0.2 s late, a polled one 30 s.
+
+### A trace through a queue
+A trace is a tree of timed spans sharing one id. Inside a process the context follows the code; through a queue it must be carried: the ingester puts the W3C `traceparent` in the job's arguments, and the worker starts its span with it as the parent. One picture then shows the firing statement, the 37 ms in the queue and FCM's 556 ms. Sample one trace in ten, but keep the rare important ones (`alerts.fire`) always.
+
+### Libraries that do nothing, silently
+An OpenTelemetry instrumentor is a singleton: the second `instrument()` call does nothing, with no error, and SQLAlchemy decides at connect time whether a connection fires events. Every "it's instrumented" needs a test that looks for the span.
+
+### Chaos: one thing at a time, under load, measured
+Hold thousands of realistic clients, break exactly one thing, and watch what the users see (connected, behind, reconnects, failed connects). The two real bugs of this phase appeared only like that: neither shows with one client, and neither shows in a unit test.
+
+### Measure a trade-off before choosing
+Per-message deflate doubles a socket's memory (49 → 100 KB) and shrinks its traffic 8.6×. For phones on mobile data, that's an easy yes, now that it's measured.

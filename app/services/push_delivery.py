@@ -37,6 +37,7 @@ once; the app's list has all three.
 """
 
 import logging
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -47,6 +48,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
 from app.core.config import settings
+from app.core.metrics import FCM_SEND
+from app.core.tracing import span
 from app.core.push import PushMessage, PushResult, PushSender
 from app.models.alert import PUSH_FAILED, PUSH_PENDING, PUSH_SENT, PUSH_SKIPPED
 from app.services.device_service import forget_dead_tokens
@@ -258,8 +261,11 @@ async def deliver(db: AsyncSession, sender: PushSender, claimed: list[Claimed]) 
 
     results: list[PushResult] = []
     if len(messages) > 0:
+        started = time.perf_counter()
         try:
-            results = await sender.send(messages)
+            with span("fcm.send", {"push.messages": len(messages)}):
+                results = await sender.send(messages)
+            FCM_SEND.observe(time.perf_counter() - started)  # Phase 8: Google's round trip
         except Exception as error:  # FCM unreachable, a transport error: every push is "try again"
             logger.warning("Push delivery failed (%s: %s): every notification will be retried.", type(error).__name__, error)
             results = []

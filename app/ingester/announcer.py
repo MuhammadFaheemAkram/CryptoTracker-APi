@@ -38,6 +38,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.redis_client import ALERTS_CHANNEL
+from app.core.tracing import trace_context
 from app.models.alert import NOTIFICATION_ALERT
 from app.schemas.alerts import NotificationResponse
 
@@ -106,7 +107,12 @@ class AlertAnnouncer:
                 await self.redis.publish(ALERTS_CHANNEL, message)
                 self.published = self.published + len(items)
                 if self.queue is not None:
-                    await self.queue.enqueue_job(PUSH_JOB, ids)
+                    # Phase 8: the trace travels with the job (only when tracing is on).
+                    context = trace_context()
+                    if context:
+                        await self.queue.enqueue_job(PUSH_JOB, ids, trace_context=context)
+                    else:
+                        await self.queue.enqueue_job(PUSH_JOB, ids)
                     self.queued = self.queued + len(ids)
         except (RedisError, OSError, TimeoutError) as error:
             self.failures = self.failures + 1

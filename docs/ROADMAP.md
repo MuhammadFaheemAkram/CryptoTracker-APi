@@ -86,7 +86,13 @@
 
   512 tests (+ 3 opt-in live), mutation check 34/34 (five tests added and two strengthened for what it found). The idle sweep next to 1,000,000 notifications 0.5 ms (270 ms without the partial index); delivering 2,000 notifications 29 ms of our own work; price → FCM called p50 214 ms (362 ms with arq's default poll). Live: the exchange's time → on the stream p50 287 ms, → pushed p50 355 ms; three alerts at once = one summary push; logout → SKIPPED. Real FCM (project `cryptotracker-2dec6`): the key works; Google's round trip p50 213 ms warm, ~1.1 s cold, so the worker warms FCM up at start (first alert 1.1 s → 0.53 s after the stream). A real phone is checked in the apps' 7B. See [PHASE_7B_SUMMARY.md](PHASE_7B_SUMMARY.md).
   - **Changed in Phase 7B:** the outbox is the notification row itself, not a separate table; old notifications were marked SKIPPED by the migration; the stream's `auth` is optional and can be sent any time (also `null` to sign out).
-- **Phase 8 next:** production (Docker Compose with two ingesters and two APIs behind nginx, tracing, chaos tests; see the plan below).
+- **Phase 7B committed** (`479ff06`, 2026-12-16).
+- **Phase 8 split** (like 6 and 7):
+  - **8A built, waiting for review:** one image, Docker Compose (db 5456, redis, api ×2, ingester ×2, worker, nginx 8096 with the WebSocket upgrade, Jaeger 16696, Prometheus 9096); metrics read at scrape time from the counters each process already keeps, plus histograms (feed lag per source, a batch's age at each API, one send, FCM, jobs, REST by route template) and 14 alert rules; OpenTelemetry tracing (from FlagKit), with the trace carried from the ingester's `alerts.fire` through the push job to `fcm.send`; chaos under 4,000 sockets inside the Compose network.
+
+    553 tests (+ 3 opt-in live), mutation check 32/32 (one skipped: an ambiguous pattern). Chaos (SIGKILL from the VM): the leader → the standby led within the same second; Redis → hubs resynced in 0.7 s, phones saw nothing; an API replica → 2,002 dropped sockets back within 5 s; the leader's internet cut for 60 s → stale at the limit, fresh 6 s after; rolling restarts → 0 failed connects, replicas left at 2,002 / 1,998. Run 2's verdict: 4,000 of 4,000 up to date at the end. One replica with 4,000 sockets: 0.35 cores, 530 MB; a batch reaches the hubs p50 197 ms after the trade. See [PHASE_8A_SUMMARY.md](PHASE_8A_SUMMARY.md).
+  - **Changed in Phase 8A:** the stream has its own nginx upstream (`max_fails=0`, `least_conn`): with the passive check, a rolling restart shut both replicas out (a WebSocket probe never finishes). Services on both networks are reached by internal-only names (`db.internal`): cutting the ingester's internet had cut its database. Feed-lag alerting is split: a polled price is ~30 s old by nature. `ct_feed_events_total` added after the Mac's own internet flapped mid-session. Restart policies added (there were none).
+  - **8B:** Schemathesis on the REST API, a fuzz of the WebSocket protocol, the final load test, the final docs. Also proposed for 8B or later: a leader whose feeds are all dead steps down, so a standby with internet can lead.
 
 ---
 
@@ -248,7 +254,7 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - The `alert` message on the WebSocket when the app is open (after `auth`).
    - Measured: 100,000 alerts in memory, the cost per tick; trigger → push sent p50.
 8. **Production.**
-   - Docker Compose: db 5456, redis, api ×2, ingester ×2 (leader + standby), worker, nginx 8096 (WebSocket upgrade), Jaeger 16696.
+   - Docker Compose: db 5456, redis, api ×2, ingester ×2 (leader + standby), worker, nginx 8096 (WebSocket upgrade), Jaeger 16696, Prometheus 9096. (8A)
    - Chaos: `kill -9` the leading ingester, restart Redis, silence the exchange, rolling-restart the API under 4,000 sockets; every socket back and up to date.
    - Metrics that matter for a market: feed lag (exchange time → published), fan-out lag, conflated / dropped counts, slow consumers, candle gaps; OTEL tracing (from FlagKit).
    - Schemathesis fuzzing of the REST API, a WebSocket fuzz of the protocol, final load test, docs.

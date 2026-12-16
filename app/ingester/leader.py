@@ -97,6 +97,11 @@ def sqlstate_of(error: DBAPIError) -> str | None:
 
 
 class LeaderLock:
+    @property
+    def sql_engine(self):
+        """The engine behind the leader's connection (Phase 8: tracing instruments it)."""
+        return self._engine.sync_engine
+
     def __init__(self, database_url: str, wait_seconds: float, key: int = INGESTER_LOCK_KEY):
         self.key = key
         self.wait_seconds = wait_seconds

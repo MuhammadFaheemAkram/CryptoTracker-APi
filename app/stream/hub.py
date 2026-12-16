@@ -64,6 +64,7 @@ from redis.exceptions import RedisError
 
 from app.core import clock
 from app.core.config import settings
+from app.core.metrics import HUB_BATCH_AGE, counter, gauge, register_reader, unregister_reader
 from app.core.redis_client import ALERTS_CHANNEL, get_redis
 from app.market.freshness import stale_after_seconds
 from app.market.snapshot import BATCH_CHANNEL, Snapshot, read_snapshot
@@ -335,6 +336,20 @@ class QuoteHub:
             self.seq = seq
         return moved
 
+    def read_metrics(self):
+        """Phase 8: this replica's stream, read at scrape time (app/core/metrics.py)."""
+        yield gauge("ct_stream_connections", "Open sockets on this API replica.", len(self.listeners))
+        yield gauge("ct_stream_signed_in_people", "People with at least one signed-in socket here (Phase 7B).", len(self._by_user))
+        yield gauge("ct_hub_seq", "The last batch this hub applied.", self.seq or 0)
+        yield counter(
+            "ct_hub_events", "The hub: batches applied, gaps found, resyncs, Redis losses, stale prices pushed, alerts relayed.",
+            {
+                "batches": self.batches, "gaps": self.gaps, "resyncs": self.resyncs, "redis_losses": self.redis_losses,
+                "stale_pushes": self.stale_pushes, "alerts_relayed": self.alerts_relayed,
+            },
+            "event",
+        )
+
     def handle_batch(self, data: dict) -> None:
         """One message from the channel. Old or repeated: ignored. A gap: applied, then a resync."""
         seq = data.get("seq")
@@ -350,6 +365,7 @@ class QuoteHub:
             self.gaps = self.gaps + 1
             self._resync_needed = True
         self.batches = self.batches + 1
+        observe_batch_age(quotes)
         self.apply(seq, quotes)
 
     def load(self, snapshot: Snapshot | None) -> int:
@@ -478,16 +494,38 @@ class QuoteHub:
 _hub: QuoteHub | None = None
 
 
+def observe_batch_age(quotes: list) -> None:
+    """
+    Phase 8: how old the batch's NEWEST price was when it reached this hub
+    (the exchange -> ingester -> Redis -> here). Once per batch, 4 a second.
+    The text times sort like the times themselves (one format, always UTC).
+    """
+    newest = None
+    for quote in quotes:
+        updated_at = quote.get("updatedAt") if isinstance(quote, dict) else None
+        if isinstance(updated_at, str) and (newest is None or updated_at > newest):
+            newest = updated_at
+    if newest is None:
+        return  # a heartbeat batch: nothing moved
+    try:
+        moment = datetime.fromisoformat(newest)
+    except ValueError:
+        return
+    HUB_BATCH_AGE.observe(max((clock.utc_now() - moment).total_seconds(), 0.0))
+
+
 def get_quote_hub() -> QuoteHub:
     """One hub per process, made on first use (like get_redis())."""
     global _hub
     if _hub is None:
         _hub = QuoteHub()
+        register_reader("hub", _hub.read_metrics)  # Phase 8
     return _hub
 
 
 async def close_quote_hub() -> None:
     global _hub
     if _hub is not None:
+        unregister_reader("hub")
         await _hub.close()
         _hub = None

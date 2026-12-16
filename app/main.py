@@ -33,6 +33,7 @@ from app.core.database import engine
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import RequestContextMiddleware
+from app.core.tracing import instrument_app, setup_tracing, shutdown_tracing
 from app.core.redis_client import close_redis
 from app.stream.hub import close_quote_hub, get_quote_hub
 from app.stream.protocol import SERVER_RESTART
@@ -109,6 +110,10 @@ def drain_streams_on_exit(
             return
 
 
+# Phase 8: OpenTelemetry, when OTEL_ENABLED (app/core/tracing.py).
+setup_tracing("cryptotracker-api", [engine.sync_engine])
+
+
 @asynccontextmanager
 async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     """Startup before `yield`, shutdown after it."""
@@ -118,6 +123,7 @@ async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     await close_quote_hub()
     await close_redis()
     await engine.dispose()
+    shutdown_tracing()  # Phase 8: send the last spans
 
 
 app = FastAPI(
@@ -136,3 +142,7 @@ register_exception_handlers(app)
 app.add_middleware(RequestContextMiddleware)
 app.include_router(health.router)
 app.include_router(api_router, prefix=settings.api_v1_prefix)
+
+# Phase 8: a SERVER span per request (a no-op when tracing is off). Added last,
+# so it wraps everything above, the request-id middleware included.
+instrument_app(app)

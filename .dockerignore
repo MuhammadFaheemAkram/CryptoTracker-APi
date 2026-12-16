@@ -1,0 +1,17 @@
+# What `docker build` must NOT copy into the image (smaller, faster, and no
+# secrets: the Firebase key reaches the worker as a Compose secret instead).
+.env
+secrets/
+.venv/
+.git/
+.hypothesis/
+.pytest_cache/
+__pycache__/
+*.pyc
+var/
+tests/
+docs/
+deploy/
+.idea/
+.vscode/
+.DS_Store

@@ -26,6 +26,7 @@ from sqlalchemy import text
 from app.api.deps import DbSession
 from app.core import clock
 from app.core.config import settings
+from app.core.metrics import render
 from app.core.redis_client import get_redis
 from app.market.snapshot import read_heartbeat
 from app.schemas import HealthResponse, ReadyResponse
@@ -74,3 +75,14 @@ async def readiness(db: DbSession, response: Response):
         response.status_code = 503
         return ReadyResponse(status="not_ready", postgres=postgres, redis=redis_status, market=market)
     return ReadyResponse(status="ready", postgres=postgres, redis=redis_status, market=market)
+
+
+@router.get("/metrics", include_in_schema=False)
+async def metrics() -> Response:
+    """
+    Phase 8: this replica's metrics for Prometheus (app/core/metrics.py).
+    Not reachable through nginx: Prometheus scrapes each replica directly
+    on the internal network, so the numbers never mix two replicas.
+    """
+    body, content_type = render()
+    return Response(content=body, media_type=content_type)

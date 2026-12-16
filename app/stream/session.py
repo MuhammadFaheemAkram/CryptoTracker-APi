@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core import clock
 from app.core.config import settings
+from app.core.metrics import STREAM_CLOSED, STREAM_SEND
 from app.core.security import InvalidTokenError, decode_access_token_with_expiry
 from app.repositories import UserRepository
 from app.schemas.common import utc_z_text
@@ -118,8 +119,10 @@ class StreamSession:
     async def send(self, text: str) -> None:
         """One message, or ClientGone. A send stuck for too long = a slow consumer."""
         try:
+            started = time.perf_counter()
             async with asyncio.timeout(settings.stream_send_timeout_seconds):
                 await self.websocket.send_text(text)
+            STREAM_SEND.observe(time.perf_counter() - started)
         except TimeoutError:
             self.listener.close(SLOW_CONSUMER, reconnect_delay_ms())
             raise ClientGone() from None
@@ -360,6 +363,7 @@ async def run_stream(websocket: WebSocket, hub: QuoteHub, sessions: async_sessio
             task.cancel()
         await asyncio.gather(receiver, sender, return_exceptions=True)
         hub.remove(listener)
+        STREAM_CLOSED.labels(listener.closed_reason or "unknown").inc()
         logger.info(
             "Stream closed (%s) after %.1f s: %s messages out (%s quotes), %s in; %s",
             listener.closed_reason, time.monotonic() - session.opened_at,

@@ -24,3 +24,12 @@ websockets==17.4
 httpx==0.28.1
 certifi==2026.11.20
 firebase-admin==7.8.0
+# Phase 8: OpenTelemetry TRACING (off by default; on in Docker Compose, one
+# trace in ten), as in FlagKit; and Prometheus METRICS (GET /metrics on the
+# API, a small /metrics server in the ingester and the worker), as in Momentum.
+opentelemetry-sdk==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-instrumentation-fastapi==0.66b3
+opentelemetry-instrumentation-sqlalchemy==0.66b3
+opentelemetry-instrumentation-redis==0.66b3
+prometheus-client==0.26.0

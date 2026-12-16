@@ -55,11 +55,13 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core import clock
+from app.core.metrics import FEED_LAG
 from app.ingester.alerts import AlertWatcher
 from app.ingester.candle_store import PartitionGuard, load_reference_24h, save_candles
 from app.ingester.leader import LeaderLock
 from app.ingester.quote_store import CatalogueCoin, catalogue_fingerprint, load_catalogue, load_quotes, save_quotes
 from app.market.candles import CandleBuilder
+from app.market.freshness import is_stale
 from app.market.snapshot import WriteResult, read_snapshot, write_batch
 from app.market.state import LiveQuote, MarketState
 from app.market.ticks import MarketFeed
@@ -87,6 +89,18 @@ def quote_from_snapshot(entry: dict, received_at: datetime) -> LiveQuote:
         quoted_at=datetime.fromisoformat(entry["updatedAt"]),
         received_at=received_at,
     )
+
+
+def observe_feed_lag(batch: list[LiveQuote], now: datetime) -> None:
+    """
+    Phase 8: exchange time -> published, per price in the batch (a few dozen
+    a second: cheap). Stale prices are left out: they're not LATE, they're
+    OLD (a quiet MATIC, the seed's prices before the first trade), and
+    ct_market_quotes_stale counts them instead.
+    """
+    for quote in batch:
+        if not is_stale(quote.source, quote.quoted_at, now):
+            FEED_LAG.labels(quote.source).observe(max((now - quote.quoted_at).total_seconds(), 0.0))
 
 
 class MarketEngine:
@@ -227,6 +241,7 @@ class MarketEngine:
         if result.published:
             self.state.last_seq = result.seq
             self.batches_published = self.batches_published + 1
+            observe_feed_lag(batch, self.now())
         if result.snapshot_was_missing and len(batch) < len(self.state.quotes):
             # Redis had lost the hash: only this batch's coins are in it now.
             logger.warning("Redis's market snapshot was missing: sending every coin again.")

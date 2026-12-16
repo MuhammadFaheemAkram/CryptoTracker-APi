@@ -42,6 +42,8 @@ import sys
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
+from app.core.tracing import current_trace_id
+
 
 
 # "-" when there's no request (startup, the background scheduler).
@@ -57,6 +59,11 @@ class RequestIdFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.request_id = request_id_var.get()
+        # Phase 8: inside a KEPT trace, its id too (the JSON line gets a
+        # "trace_id" field: from a log line to its picture in Jaeger).
+        trace_id = current_trace_id()
+        if trace_id is not None:
+            record.trace_id = trace_id
         return True  # True = keep the record
 
 
