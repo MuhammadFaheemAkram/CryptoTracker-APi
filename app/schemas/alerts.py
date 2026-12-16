@@ -15,18 +15,25 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from app.schemas.account import CoinIdText, CurrencyCode, StrictRequest
-from app.schemas.common import CamelModel, DecimalText, DecimalTextIn, UtcDateTime
+from app.schemas.common import BoolIn, CamelModel, DecimalText, DecimalTextIn, UtcDateTime
 
 AlertKind = Literal["PRICE_ABOVE", "PRICE_BELOW", "CHANGE_UP", "CHANGE_DOWN"]
 AlertStatus = Literal["ACTIVE", "PAUSED", "TRIGGERED"]
 # What the phone may set: TRIGGERED is the engine's to set.
 SettableStatus = Literal["ACTIVE", "PAUSED"]
-# A percentage IN: a JSON number, strictly ("5" as text is a 422, as is NaN).
-PercentIn = Annotated[float, Field(strict=True, allow_inf_nan=False, examples=[5])]
-
 # A rise can be any size; a fall of 100 % or more can't happen.
 MAX_RISE_PCT = 1_000
 MAX_FALL_PCT = 99
+
+# A percentage IN: a JSON number, strictly ("5" as text is a 422, as is NaN),
+# and BOUNDED here, before any code touches it (Phase 8B). Schemathesis sent
+# {"percent": 5.07e+27}: rounding it to 2 decimals needs 30 digits, more than
+# Decimal's 28, so quantize() raised InvalidOperation. Pydantic turns only
+# ValueError into a 422; anything else is a 500. The bounds also appear in
+# the schema (minimum 0.01, maximum 1000), so the apps can see them: 0.01, not
+# "more than 0", because a percentage is kept to 2 decimals (0.001 would
+# round to 0.00, and the stateful fuzz caught the schema promising it).
+PercentIn = Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0.01, le=MAX_RISE_PCT, examples=[5])]
 DEFAULT_NOTIFICATION_PAGE = 30
 MAX_NOTIFICATION_PAGE = 100
 PRICE_KIND_NAMES = ("PRICE_ABOVE", "PRICE_BELOW")
@@ -57,7 +64,7 @@ class AlertCreate(StrictRequest):
     price: DecimalTextIn | None = Field(default=None, description="PRICE_ABOVE / PRICE_BELOW: more than 0.", examples=["65000"])
     currency: CurrencyCode | None = Field(default=None, description="PRICE_*: default, your settings' currency.")
     percent: PercentIn | None = Field(default=None, description="CHANGE_UP / CHANGE_DOWN: 5 = 5 % in 24 h.")
-    repeat: bool = Field(default=False, description="Fire again each time the price comes back to the line.")
+    repeat: BoolIn = Field(default=False, description="Fire again each time the price comes back to the line.")
 
     @model_validator(mode="after")
     def target_matches_kind(self):
@@ -87,7 +94,7 @@ class AlertUpdate(StrictRequest):
     price: DecimalTextIn = Field(default=None)
     currency: CurrencyCode = Field(default=None)
     percent: PercentIn = Field(default=None)
-    repeat: bool = Field(default=None)
+    repeat: BoolIn = Field(default=None)
     status: SettableStatus = Field(default=None)
 
     @model_validator(mode="after")

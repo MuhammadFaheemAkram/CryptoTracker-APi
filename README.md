@@ -16,7 +16,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 6B committed (`1640ab2`): the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
 - Phase 7A committed (`cc9c2f6`): price alerts. Above / below a price in your own currency, or a 24 h move; one-time or repeating with a margin; checked in the leading ingester against every fresh price (3.5 µs against 100,000 alerts), fired exactly once by one conditional statement that also writes the notification; never from stale or seed prices.
 - Phase 7B committed (`479ff06`): the alert reaches the phone. Devices (installation + FCM token; login takes a shared phone over, logout stops its pushes); the notification row is the push outbox, written by the same firing statement; the ingester announces each flush on Redis (to the stream) and queues a push job (to the worker); the worker pushes through FCM (one summary for several, dead tokens forgotten, retries with backoff, a sweeper for anything lost); the stream's `auth` / `alert` messages for the open app. Live: the exchange's time → on the stream p50 287 ms, → pushed p50 355 ms; real FCM answers in p50 213 ms (the worker warms it up at start). Findings and numbers: [docs/PHASE_7B_SUMMARY.md](docs/PHASE_7B_SUMMARY.md).
-- **Phase 8A built, waiting for review:** running it like production. One image and Docker Compose (2 API replicas, 2 ingesters, the worker, nginx, PostgreSQL, Redis, Jaeger, Prometheus); metrics read at scrape time plus histograms (feed lag, a batch's age at each API, sends, FCM) and 14 alert rules; tracing from a request to its SQL, and one trace from an alert firing in the ingester through the worker to FCM. Chaos under 4,000 phones: kill -9 the leader, Redis, an API replica; cut the exchange; rolling restarts. 4,000 of 4,000 ended up to date with 0 failed connects, after two real fixes (nginx shut both replicas out after a rolling restart; cutting the internet cut the database). Findings and numbers: [docs/PHASE_8A_SUMMARY.md](docs/PHASE_8A_SUMMARY.md).
+- Phase 8A committed (`554e38a`): running it like production. One image and Docker Compose (2 API replicas, 2 ingesters, the worker, nginx, PostgreSQL, Redis, Jaeger, Prometheus); metrics read at scrape time plus histograms (feed lag, a batch's age at each API, sends, FCM) and 14 alert rules; tracing from a request to its SQL, and one trace from an alert firing in the ingester through the worker to FCM. Chaos under 4,000 phones: kill -9 the leader, Redis, an API replica; cut the exchange; rolling restarts. 4,000 of 4,000 ended up to date with 0 failed connects, after two real fixes (nginx shut both replicas out after a rolling restart; cutting the internet cut the database). Findings and numbers: [docs/PHASE_8A_SUMMARY.md](docs/PHASE_8A_SUMMARY.md).
+- **Phase 8B built, waiting for review:** fuzzing and the final load test. Schemathesis on every REST operation (single and stateful passes, a reviewed baseline of 11 business rules) found three real bugs: numbers accepted as dates (`"executedAt": 1765000000` would have stored a 2025 purchase), a 500 on a date without a zone, a 500 on a 5×10²⁷ percentage. A model-based fuzz of the stream (2,000 random conversations, concurrent churn) found none. The load test (open loop, 4,000 phones held) found full garbage collections stopping each replica for ~200 ms: freezing the startup heap and a larger young generation took the p99 at 200/s from 1,460 ms to 59 ms. Capacity: ~400 requests/s on two replicas, one core each. Findings and numbers: [docs/PHASE_8B_SUMMARY.md](docs/PHASE_8B_SUMMARY.md).
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -226,6 +227,18 @@ COMPOSE_STREAM_MAX_PER_IP=10000 docker compose up -d api
 docker run --rm --network cryptotracker-api_internal --ulimit nofile=65536:65536 -v "$PWD/scripts:/app/scripts:ro" cryptotracker-api:local python -m scripts.chaos_streams --sockets 4000 --seconds 600
 ```
 
+Phase 8B's load test: the apps' screens at scheduled rates (open loop), from inside the network, while the phones above are held. It makes 400 people with tokens, steps through the rates, and deletes them at the end; it stops at 1% errors or a p99 over 1 s:
+
+```bash
+docker compose run --rm --no-deps -v "$PWD/scripts:/app/scripts:ro" -e LOG_LEVEL=WARNING api python -m scripts.load_final --people 400 --rates 200,400 --step-seconds 45
+```
+
+The garbage collector's settings for a comparison (the defaults are `true` and `20000`):
+
+```bash
+COMPOSE_STREAM_MAX_PER_IP=10000 COMPOSE_GC_FREEZE=false COMPOSE_GC_YOUNG_THRESHOLD=2000 docker compose up -d api
+```
+
 ```bash
 docker compose down
 ```
@@ -258,6 +271,22 @@ Phase 2's measurements: CPU per tick rate (in-process, Redis database 4), and ta
 
 ```bash
 .venv/bin/python -m scripts.measure_ingester failover --rounds 5
+```
+
+Phase 8B's REST fuzz (its own API on port 8017, the test database, Redis 5; reports in `var/fuzz/`). It fails on anything not in `scripts/fuzz_baseline.json`:
+
+```bash
+.venv/bin/python -m scripts.fuzz_api --examples 100
+```
+
+```bash
+.venv/bin/python -m scripts.fuzz_api --examples 100 --with-nul
+```
+
+The stream fuzz is in the normal suite (60 examples); harder:
+
+```bash
+STREAM_FUZZ_EXAMPLES=2000 .venv/bin/pytest tests/test_stream_fuzz.py
 ```
 
 Changing what the market endpoints send **on purpose** (regenerates `tests/fixtures/contract/*_v1.json`; review the diff):
@@ -334,6 +363,7 @@ app/
                                means (dead token / retry / refused) (Phase 7B, from RoamReady)
     metrics.py                 Phase 8A: the Prometheus registry: counters read at scrape time, histograms
     tracing.py                 Phase 8A: OpenTelemetry (from FlagKit): sampling, the trace through the queue
+    gc_tuning.py               Phase 8B: freeze the startup heap, a larger young generation (measured)
     database.py, exceptions.py, logging.py, rate_limit.py, security.py, clock.py, db_errors.py   (ported)
   domain/
     money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap,
@@ -448,6 +478,9 @@ scripts/
                                the summary, logout (the demo account)
   check_fcm.py                 Phase 7B: does the Firebase key work (dry run, or one real push)
   chaos_streams.py             Phase 8A: thousands of phones held while the system is broken on purpose
+  fuzz_api.py                  Phase 8B: Schemathesis on every operation (single + stateful passes)
+  fuzz_baseline.json           Phase 8B: the 11 business-rule refusals we read and accepted
+  load_final.py                Phase 8B: the open-loop load test: the apps' screens at scheduled rates
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -478,12 +511,15 @@ tests/
   test_metrics.py              Phase 8A: every metric moves when it should; route templates; readers
   test_tracing.py              Phase 8A: a request's trace; the firing -> worker -> FCM trace; privacy
   test_deploy_config.py        Phase 8A: the nginx / Compose / Prometheus rules the findings produced
+  test_fuzz_findings.py        Phase 8B: each REST fuzz finding as a test (numbers as dates, 5e27 %)
+  test_stream_fuzz.py          Phase 8B: the stream protocol fuzzed: parser, a model of a conversation,
+                               concurrent churn and the hub's indexes left empty
 Dockerfile, .dockerignore      Phase 8A: one image for every process, non-root
 docker-compose.yml             Phase 8A: the whole system: two networks, internal-only names, budgets
 deploy/
   nginx/nginx.conf             the front door: REST upstream + the stream's own (least_conn, max_fails=0)
   prometheus/prometheus.yml    every replica of every process, every 5 s
-  prometheus/alerts.yml        the 14 rules: no leader, feed lag, stale market, phones behind, pushes...
+  prometheus/alerts.yml        the 15 rules: no leader, feed lag, stale market, phones behind, pushes...
 docs/
   ROADMAP.md, API_CONTRACT.md, PHASE_N_SUMMARY.md, LEARNING_NOTES.md
 ```
@@ -654,6 +690,13 @@ Measured (dev server, a client on the same Mac, warm):
 - **One trace through the queue:** the ingester puts the W3C `traceparent` in the push job's arguments, and the worker's span continues it. `alerts.fire` is always kept; everything else 1 in 10.
 - **Compression stays on:** 8.6× less traffic for about 50 KB more memory per socket (measured).
 
+**Phase 8B: fuzzing and the final load test**
+- **Strict at the boundary:** a moment is ISO text with a zone, a day is `YYYY-MM-DD`, a switch is `true`/`false`. Pydantic's lax mode turned `0` into 1970 and `1765000000` into a real date in 2025; convenience at an API boundary is a bug that stores itself.
+- **Bounds live in the type, not the code:** `PercentIn` says `0.01..1000`, so a 5×10²⁷ percentage is a 422 before any rounding runs (it was a 500), and the schema tells the apps the truth.
+- **A reviewed baseline:** business rules JSON Schema can't express are written down with their reason (`fuzz_baseline.json`); anything new still fails the fuzz.
+- **The stream is fuzzed with a model, not a schema:** a conversation can't be described by OpenAPI; an independent model predicts every answer and a barrier ping marks where each answer ends.
+- **The garbage collector is tuned, by measurement:** full collections stopped each replica for ~200 ms every ~12 s under load. Freezing the startup heap halved each pause; a young generation of 20,000 (instead of 2,000) removed them: none in 75 s of load. Exported as `ct_gc_pause_seconds`, alerted as `GcPausesLong`.
+
 ---
 
 ## Exercises
@@ -773,3 +816,13 @@ Measured (dev server, a client on the same Mac, warm):
 86. Query `histogram_quantile(0.99, sum by (le, source) (rate(ct_feed_lag_seconds_bucket[5m])))` in Prometheus. Why is CoinGecko's number around 30 s, and why would one alert rule for both sources be wrong?
 87. Run the harness with and without `--no-compression` and compare each API replica's `process_resident_memory_bytes`. Where do the extra ~50 KB per socket go?
 88. Call `GET /v1/me/alerts/<an id>` and find its series in `/metrics` (from inside the network). Why is the label `/v1/me/alerts/{alert_id}` and not the id, and what would happen to Prometheus with ids?
+
+**Phase 8B**
+
+89. Change `executed_at: IsoInstant` back to `AwareDatetime` in `TransactionCreate` and POST a purchase with `"executedAt": 1765000000`. What was stored? Why is that worse than a 500?
+90. Run `scripts/fuzz_api.py --examples 50` and open `var/fuzz/`. Remove one entry from `fuzz_baseline.json` and run again: what does the report say, and why must every baseline entry have a reason written next to it?
+91. Remove `le=MAX_RISE_PCT` from `PercentIn` and PATCH an alert with `{"percent": 5.07e27}`. Which exception, and why does Pydantic turn a `ValueError` into a 422 but anything else into a 500?
+92. In `tests/test_stream_fuzz.py`, remove the barrier ping from `answer_to()`. Why do the tests become flaky rather than simply failing? What does the ping guarantee about the order of answers?
+93. Run `scripts/load_final.py` with `--rates 200` twice: once as it is, once after changing it to wait for each answer before sending the next (closed loop). Compare the p99s while one replica is paused (`docker pause`) for 5 s. Which one tells the truth, and why?
+94. Start the stack with `COMPOSE_GC_FREEZE=false COMPOSE_GC_YOUNG_THRESHOLD=2000`, hold 4,000 phones and send REST load, then query `increase(ct_gc_pause_seconds_count{generation="2"}[1m])` and `/ ...sum`. Do the same with the defaults. What changed, and why does a request's short life matter to the threshold?
+95. Attach Python's sampling profiler to a running replica (`docker exec --privileged -u root <api> python -m profiling.sampling attach --mode cpu -d 20 --sort tottime -l 15 1`). What are the top three functions under load, and which one would you remove first?

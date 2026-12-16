@@ -1,0 +1,105 @@
+{
+  "format_version": 1,
+  "schemathesis_version": "4.36.2",
+  "entries": [
+    {
+      "id": "0e0b80",
+      "operation": "GET /v1/fx",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "a200cc",
+      "operation": "GET /v1/me/notifications",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "947bfe",
+      "operation": "GET /v1/me/portfolio/transactions",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "aba21c",
+      "operation": "PATCH /v1/me/alerts/{alert_id}",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "8e6ea2",
+      "operation": "PATCH /v1/me/portfolio/transactions/{transaction_id}",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "8b9dbc",
+      "operation": "POST /v1/auth/register",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "9cec1d",
+      "operation": "POST /v1/me/alerts",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "9a2cc9",
+      "operation": "POST /v1/me/portfolio/import",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "615c37",
+      "operation": "POST /v1/me/portfolio/transactions",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "fc0642",
+      "operation": "POST /v1/me/watchlist/{coin_id}/move",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    },
+    {
+      "id": "fe81d9",
+      "operation": "PUT /v1/me/devices/{installation_id}",
+      "check": "positive_data_acceptance",
+      "failure": "RejectedPositiveData",
+      "signature": "422",
+      "first_seen": "2026-12-16",
+      "last_seen": "2026-12-16"
+    }
+  ]
+}

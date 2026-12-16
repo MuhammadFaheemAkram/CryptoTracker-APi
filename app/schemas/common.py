@@ -10,17 +10,20 @@ sets the session time zone, app/core/database.py), and `UtcDateTime` below
 writes them with a "Z". The phone parses that into an Instant / Date and
 formats it in ITS OWN time zone. The server never sends "2h ago".
 
+Instants IN (`IsoInstant`) are ISO-8601 TEXT with a zone, and days IN
+(`IsoDay`) are "YYYY-MM-DD" text: never a number (Phase 8B, below).
+
 MONEY ON THE WIRE
 -----------------
 `DecimalText` (responses) and `DecimalTextIn` (requests): see
 app/domain/money.py for why money travels as text.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer, WithJsonSchema
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, PlainSerializer, WithJsonSchema
 
 from app.domain.money import DECIMAL_TEXT_PATTERN, SIGNED_DECIMAL_TEXT_PATTERN, decimal_to_text, parse_decimal_text
 
@@ -70,6 +73,48 @@ def utc_z_text(value: datetime) -> str:
 
 
 UtcDateTime = Annotated[datetime, PlainSerializer(utc_z_text, return_type=str)]
+
+
+# ------------------------------------------------------------------ what clients send: text, never numbers
+#
+# Pydantic's default ("lax") mode converts generously: a NUMBER becomes a
+# moment (seconds since 1970), 1 and "yes" become true. Schemathesis found
+# it (Phase 8B): `{"addedAt": 0}` was saved as "starred on 1 January 1970",
+# and `GET /v1/fx?date=0` answered 200 with the rates of 1970 (none). A
+# phone that sends a number has a bug, and it should hear so (422) instead
+# of storing a wrong date for ever. Same lesson as FlagKit's Phase 8.
+#
+# Android analogy: kotlinx.serialization's strict mode (isLenient = false):
+# a field typed as a string doesn't quietly accept 0.
+
+
+def _instant_text_only(value: object) -> object:
+    if not isinstance(value, str):
+        raise ValueError("an ISO-8601 date and time with a zone, as text (e.g. 2026-12-13T09:30:00Z)")
+    # "1765000000" as TEXT would still be read as a number of seconds: an
+    # instant starts with a year and has a T (or a space) after the day.
+    if len(value) < 16 or value[4] != "-" or value[10] not in "Tt ":
+        raise ValueError("an ISO-8601 date and time with a zone (e.g. 2026-12-13T09:30:00Z), not a number")
+    return value
+
+
+def _day_text_only(value: object) -> object:
+    if not isinstance(value, str) or len(value) != 10 or value[4] != "-" or value[7] != "-":
+        raise ValueError("a day as YYYY-MM-DD (e.g. 2026-12-13)")
+    return value
+
+
+def _true_or_false_only(value: object) -> object:
+    if not isinstance(value, bool):
+        raise ValueError("true or false")
+    return value
+
+
+# An instant from a phone: text, with its zone ("Z" or "+05:00"). Without a
+# zone, "2026-12-13T10:00:00" would mean a different moment on every server.
+IsoInstant = Annotated[AwareDatetime, BeforeValidator(_instant_text_only)]
+IsoDay = Annotated[date, BeforeValidator(_day_text_only)]
+BoolIn = Annotated[bool, BeforeValidator(_true_or_false_only)]
 
 
 # ------------------------------------------------------------------ money

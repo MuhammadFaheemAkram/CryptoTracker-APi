@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.7.1"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.8.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -293,6 +293,11 @@ class Settings(BaseSettings):
     # server in a thread). None = no server (development, the tests); 9101 in
     # Docker Compose. The API serves GET /metrics on its own port instead.
     metrics_port: int | None = Field(default=None, ge=1, le=65535)
+    # Phase 8B: the garbage collector (app/core/gc_tuning.py). Off here and in
+    # the tests; Docker Compose freezes the startup heap and raises the
+    # young-generation threshold (None = Python's own 2,000).
+    gc_freeze: bool = False
+    gc_young_threshold: int | None = Field(default=None, ge=100, le=1_000_000)
     # Phase 8: OpenTelemetry tracing (app/core/tracing.py). Off by default;
     # Docker Compose turns it on with one trace in ten.
     otel_enabled: bool = False

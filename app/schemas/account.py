@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field
 
 from app.models.coin import COIN_ID_PATTERN
-from app.schemas.common import CamelModel, DecimalText, UtcDateTime
+from app.schemas.common import CamelModel, DecimalText, IsoInstant, UtcDateTime
 
 CoinIdText = Annotated[str, Field(min_length=1, max_length=64, pattern=COIN_ID_PATTERN, examples=["bitcoin"])]
 CurrencyCode = Literal["USD", "EUR", "GBP", "JPY"]
@@ -61,7 +61,7 @@ class MoveRequest(StrictRequest):
 
 class ImportItemRequest(StrictRequest):
     coin_id: CoinIdText
-    added_at: datetime | None = Field(default=None, description="When the phone starred it (kept; a future time becomes now).")
+    added_at: IsoInstant | None = Field(default=None, description="When the phone starred it, with a zone (kept; a future time becomes now).")
 
 
 class WatchlistImportRequest(StrictRequest):

@@ -51,6 +51,7 @@ from arq.connections import RedisSettings
 from app.core import clock
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
+from app.core.gc_tuning import tune_gc
 from app.core.metrics import JOB_FAILURES, JOB_SECONDS, PUSHES
 from app.core.tracing import setup_tracing, shutdown_tracing, traced_job
 from app.core.push import FcmPushSender, get_sender
@@ -138,6 +139,7 @@ async def startup(ctx: dict) -> None:
                 logger.info("Push: %s.", await ctx["push"].warm_up())
         except Exception as error:  # noqa: BLE001 - the worker must start anyway
             logger.warning("Push: FCM warm-up failed (%s: %s); pushes will retry.", type(error).__name__, error)
+    tune_gc("worker")  # Phase 8B
     logger.info(
         "Worker started (CoinGecko key: %s; push: %s).",
         "yes" if settings.coingecko_api_key else "no, keyless", settings.push_provider,

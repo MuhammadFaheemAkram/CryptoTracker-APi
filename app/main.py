@@ -31,6 +31,7 @@ from app.api.routes import health
 from app.core.config import settings
 from app.core.database import engine
 from app.core.exceptions import register_exception_handlers
+from app.core.gc_tuning import tune_gc
 from app.core.logging import setup_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.tracing import instrument_app, setup_tracing, shutdown_tracing
@@ -119,6 +120,7 @@ async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     """Startup before `yield`, shutdown after it."""
     drain_streams_on_exit()
     get_quote_hub().ensure_started()  # subscribe now, not at the first phone
+    tune_gc("api")  # Phase 8B: last, so everything made at startup is frozen
     yield  # the app serves requests while we're paused here
     await close_quote_hub()
     await close_redis()

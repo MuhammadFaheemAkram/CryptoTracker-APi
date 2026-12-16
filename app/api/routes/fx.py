@@ -15,7 +15,7 @@ and proxies may keep them an hour (ETag, then 304). A date more than a week
 back never changes: a day.
 """
 
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -26,6 +26,7 @@ from app.core import clock
 from app.core.exceptions import BusinessRuleError
 from app.core.http_cache import content_etag, if_none_match_matches, not_modified
 from app.schemas import FxRatesResponse
+from app.schemas.common import IsoDay
 from app.services.fx import BASE_CURRENCY, rates_on
 
 router = APIRouter(prefix="/fx", tags=["FX"])
@@ -40,7 +41,8 @@ NOT_MODIFIED = {304: {"description": "Your copy is current (If-None-Match)."}}
 async def fx_rates(
     request: Request,
     db: DbSession,
-    on: Annotated[date | None, Query(alias="date", description="A day (YYYY-MM-DD); default: the newest rates.")] = None,
+    # IsoDay, not `date`: lax Pydantic read ?date=0 as 1 January 1970 (Phase 8B).
+    on: Annotated[IsoDay | None, Query(alias="date", description="A day (YYYY-MM-DD); default: the newest rates.")] = None,
 ):
     today = clock.utc_now().date()
     if on is not None and on > today:

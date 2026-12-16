@@ -371,3 +371,26 @@ Hold thousands of realistic clients, break exactly one thing, and watch what the
 
 ### Measure a trade-off before choosing
 Per-message deflate doubles a socket's memory (49 → 100 KB) and shrinks its traffic 8.6×. For phones on mobile data, that's an easy yes, now that it's measured.
+
+## Phase 8B: Fuzzing and the Final Load Test
+
+### Fuzzing from the schema
+Schemathesis reads `/openapi.json` and generates requests for every operation: valid ones (a 4xx is then a bug: "valid rejected"), invalid ones (a 2xx is a bug: "invalid accepted"), and anything that 500s. It found what no hand-written test asked: a number where a date belongs, a percentage of 5×10²⁷. It also checks the schema tells the truth: we promised `percent > 0`, the code refused 0.001. Android analogy: Monkey for your API, but it reads the screen's contract first.
+
+### Lax parsing is a bug at a boundary
+Pydantic's lax mode turns `0` into 1970-01-01 and `"1"` into `true`. Inside your code that's convenient; at the edge of an API it means a client bug becomes stored data, with a 200. `IsoInstant`, `IsoDay` and `BoolIn` refuse anything but the documented text. And a bound written in the type (`ge`, `le`) is checked before your code runs; a bound in your code comes after the rounding that crashed.
+
+### Stateful fuzzing and the harness's own bugs
+Following the schema's links (create → read → change → delete) tests sequences. But a harness can lie: our pinned id overrode the id the link produced, and a deleted fixture looked like a server bug. Read every finding; keep the false ones out of the baseline by fixing the harness.
+
+### Fuzzing a conversation
+A WebSocket isn't request → response, so no schema can drive it. Write a model of the protocol (what each message should answer), let Hypothesis write random conversations, and compare. The hard part is knowing where one answer ends: a ping with a unique id after every message is a barrier, because the session answers in order.
+
+### Open loop, and checking the measurement
+A closed-loop generator waits for each answer, so it slows down exactly when the server does and hides the delay (coordinated omission). Ours schedules requests at a fixed rate and measures from the scheduled time. It also reports its own lateness: if the generator falls behind, the numbers are about the generator. And a load generator killed mid-run kept sending for 15 minutes: always check what's still running.
+
+### Stop-the-world garbage collection
+Reference counting frees most Python objects at once; the cyclic collector runs by generations. A FULL collection walks every tracked object and stops the whole process: every request and socket on that replica waits. Under load it was ~200 ms every ~12 s, on both replicas within a second. Two knobs: `gc.freeze()` after startup (the app's own 174,000 objects are never walked again), and a larger young generation, so a request's objects die before they're promoted. Measure first: `gc.callbacks` timed each collection into a histogram. Android analogy: ART's "GC paused" and why Android made its collector concurrent.
+
+### Profiling a live process
+Python 3.15's sampling profiler attaches to a running process (`python -m profiling.sampling attach <pid>`) and costs it almost nothing. Inside a container it needs ptrace: `docker exec --privileged -u root`. It answered "is it CPU?" (no: 12%) and pointed at gzip, JSON and the GC.

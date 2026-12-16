@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.redis_client import make_redis
 from app.core.database import create_db_engine
+from app.core.gc_tuning import tune_gc
 from app.core.metrics import register_reader, start_metrics_server, unregister_reader
 from app.core.tracing import instrument_engines, setup_tracing, shutdown_tracing
 from app.ingester.candle_store import PartitionGuard
@@ -123,6 +124,7 @@ def main() -> None:
     setup_logging(settings.log_level, settings.log_json)
     start_metrics_server(settings.metrics_port)
     setup_tracing("cryptotracker-ingester")
+    tune_gc("ingester")  # Phase 8B
 
     async def with_signals() -> None:
         stop = asyncio.Event()

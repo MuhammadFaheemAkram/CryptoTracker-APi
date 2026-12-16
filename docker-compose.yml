@@ -65,6 +65,10 @@ x-app: &app
     OTEL_ENABLED: ${COMPOSE_OTEL_ENABLED:-true}
     OTEL_EXPORTER_ENDPOINT: http://jaeger.internal:4318
     OTEL_SAMPLE_RATIO: ${COMPOSE_OTEL_SAMPLE_RATIO:-0.1}
+    # Phase 8B: the garbage collector (app/core/gc_tuning.py). Freeze the
+    # startup heap, and let a request's objects die young.
+    GC_FREEZE: ${COMPOSE_GC_FREEZE:-true}
+    GC_YOUNG_THRESHOLD: ${COMPOSE_GC_YOUNG_THRESHOLD:-20000}
 
 services:
   db:

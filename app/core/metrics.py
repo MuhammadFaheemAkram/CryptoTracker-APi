@@ -39,7 +39,9 @@ build many hubs and engines; readers registered by NAME replace each other
 instead of failing as duplicates.
 """
 
+import gc
 import logging
+import time
 from collections.abc import Callable, Iterable
 
 from prometheus_client import (
@@ -52,7 +54,7 @@ from prometheus_client import (
     generate_latest,
     start_http_server,
 )
-from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily, Metric
 from prometheus_client.registry import Collector
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,66 @@ HTTP_REQUESTS = Histogram(
     "ct_http_request_seconds", "REST requests by method, route template and status (API).",
     ["method", "route", "status"], buckets=IO_BUCKETS, registry=REGISTRY,
 )
+
+
+# ---------------------------------------------------------------------------
+# Python's garbage collector: how long each collection stops the process
+# ---------------------------------------------------------------------------
+# Phase 8B's load test: under 4,000 sockets, BOTH API replicas froze for
+# 0.2-0.7 s every 10-15 s, within a second of each other, every route at
+# once (even /health). Equal load means equal allocation rates, so their
+# full collections came due together, and a full collection walks every
+# living object: thousands of sockets' worth. This makes that visible.
+#
+# The callback runs IN THE MIDDLE OF whatever code allocated the object that
+# started the collection. So it takes no lock and logs nothing (if that code
+# held the same lock, the process would deadlock); it only adds to plain
+# numbers, which the collector below reads at scrape time.
+#
+# Android analogy: the "GC freed ... paused 210ms" lines in logcat, and
+# why Android's ART moved to a concurrent collector.
+GC_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5)
+
+
+class GcPauses(Collector):
+    def __init__(self):
+        self.started_at: float | None = None
+        self.counts = {generation: [0] * (len(GC_BUCKETS) + 1) for generation in (0, 1, 2)}  # last = +Inf
+        self.sums = {generation: 0.0 for generation in (0, 1, 2)}
+
+    def callback(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self.started_at = time.perf_counter()
+            return
+        if self.started_at is None:
+            return
+        took = time.perf_counter() - self.started_at
+        self.started_at = None
+        generation = info.get("generation", 2) if info.get("generation") in (0, 1, 2) else 2
+        slot = 0
+        while slot < len(GC_BUCKETS) and took > GC_BUCKETS[slot]:
+            slot = slot + 1
+        self.counts[generation][slot] += 1
+        self.sums[generation] += took
+
+    def collect(self) -> Iterable[Metric]:
+        family = HistogramMetricFamily(
+            "ct_gc_pause_seconds", "How long each garbage collection stopped this process, by generation (2 = full).",
+            labels=["generation"],
+        )
+        for generation in (0, 1, 2):
+            counts = self.counts[generation]
+            cumulative, buckets = 0, []
+            for bound, count in zip(GC_BUCKETS + (float("inf"),), counts):
+                cumulative = cumulative + count
+                buckets.append(("+Inf" if bound == float("inf") else str(bound), cumulative))
+            family.add_metric([str(generation)], buckets, sum_value=self.sums[generation])
+        yield family
+
+
+GC_PAUSES = GcPauses()
+REGISTRY.register(GC_PAUSES)
+gc.callbacks.append(GC_PAUSES.callback)
 
 
 # ---------------------------------------------------------------------------

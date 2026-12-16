@@ -125,6 +125,15 @@ groups:
           summary: "Worker job {{ $labels.job }} failed {{ $value }} times in 15 minutes."
 
       # ---------------------------------------------------------------- the processes
+      # Phase 8B: a full garbage collection stops the whole process. 200 ms
+      # every 20 s was measured before the tuning (app/core/gc_tuning.py).
+      - alert: GcPausesLong
+        expr: histogram_quantile(0.99, sum by (le, job, instance) (rate(ct_gc_pause_seconds_bucket[10m]))) > 0.25
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "{{ $labels.job }} at {{ $labels.instance }} stops for {{ $value | humanizeDuration }} per collection (p99)."
+
       - alert: TargetDown
         expr: up == 0
         for: 1m

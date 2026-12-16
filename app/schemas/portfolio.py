@@ -15,11 +15,11 @@ import uuid
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import Field, model_validator
 
 from app.models.portfolio import MAX_NOTE_LENGTH
 from app.schemas.account import CoinIdText, CurrencyCode, StrictRequest
-from app.schemas.common import CamelModel, DecimalText, DecimalTextIn, SignedDecimalText, UtcDateTime
+from app.schemas.common import CamelModel, DecimalText, DecimalTextIn, IsoInstant, SignedDecimalText, UtcDateTime
 
 TransactionType = Literal["BUY", "SELL", "TRANSFER_IN"]
 
@@ -45,7 +45,7 @@ class TransactionCreate(StrictRequest):
     price: DecimalTextIn = Field(description="Per coin, in `currency`. 0 is allowed (an airdrop).", examples=["40000"])
     fee: DecimalTextIn = Field(default=Decimal(0), description="In `currency`.", examples=["12.5"])
     currency: CurrencyCode
-    executed_at: AwareDatetime = Field(description="When it happened, with a zone (ISO-8601).")
+    executed_at: IsoInstant = Field(description="When it happened, with a zone (ISO-8601).")
     note: str | None = Field(default=None, max_length=MAX_NOTE_LENGTH)
 
     @model_validator(mode="after")
@@ -65,7 +65,7 @@ class TransactionUpdate(StrictRequest):
     price: DecimalTextIn = Field(default=None)
     fee: DecimalTextIn = Field(default=None)
     currency: CurrencyCode = Field(default=None)
-    executed_at: AwareDatetime = Field(default=None)
+    executed_at: IsoInstant = Field(default=None)
     note: str | None = Field(default=None, max_length=MAX_NOTE_LENGTH)
 
     @model_validator(mode="after")
@@ -108,7 +108,7 @@ class HoldingImportItem(StrictRequest):
         description="Holdings saved before the server existed are in USD: the apps showed dollar prices "
         "with the chosen currency's symbol, never converted.",
     )
-    added_at: AwareDatetime | None = None
+    added_at: IsoInstant | None = None
 
     @model_validator(mode="after")
     def amount_is_positive(self):

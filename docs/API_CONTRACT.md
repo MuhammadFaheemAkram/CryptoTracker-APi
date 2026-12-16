@@ -23,6 +23,17 @@ Nothing existing changed.
 | `null` means "not known / doesn't exist", never 0 | `"totalSupply": null`, `"quote": null` | A coin with no supply cap, or no price yet, is a real state. |
 | Unknown fields must be ignored | see `market_coins_future.json` | The server adds fields without a new version. Android: `ignoreUnknownKeys = true`; Swift's `Decodable` ignores them already. |
 
+## Rules for every request (Phase 8B)
+
+Found by fuzzing: the server used to read some wrong types "generously". It no longer does; each of these is a `422`:
+
+| Field | Send | Refused |
+| --- | --- | --- |
+| A moment (`executedAt`, `addedAt`) | ISO-8601 **text with a zone**: `"2026-12-13T12:00:30Z"`, `"2026-12-13T17:00:30+05:00"` | a number (`0`, `1765000000`: seconds since 1970 are a bug, not a date), text without a zone (`"2026-12-13T12:00:30"`) |
+| A day (`?date=` on `/v1/fx`) | `YYYY-MM-DD` | `0`, `20261213`, `2026-12-1` |
+| A switch (`repeat`) | `true` / `false` | `1`, `0`, `"true"` |
+| A percentage (`percent`) | a JSON number from `0.01` to `1000` (kept to 2 decimals) | text (`"5"`), `0.001` (rounds to 0), anything above 1000 |
+
 ## Errors
 
 Every error has one shape ([`error_not_found_v1.json`](../tests/fixtures/contract/error_not_found_v1.json)):
@@ -297,7 +308,7 @@ An alert:
 {"id": "00000000-0000-4000-a000-000000000003", "coinId": "solana", "kind": "CHANGE_UP", "percent": 10}
 ```
 
-- **Kinds:** `PRICE_ABOVE` / `PRICE_BELOW` take `price` (text, > 0) and `currency` (default: your settings' currency); `CHANGE_UP` / `CHANGE_DOWN` take `percent` (a **number**, > 0; a fall at most 99), the 24 h change. Any other combination is a `422`.
+- **Kinds:** `PRICE_ABOVE` / `PRICE_BELOW` take `price` (text, > 0) and `currency` (default: your settings' currency); `CHANGE_UP` / `CHANGE_DOWN` take `percent` (a **number** from 0.01 to 1000; a fall at most 99), the 24 h change. Any other combination is a `422`.
 - **A price is judged in the alert's own currency** at today's rate: "above €65,000" stays euros when the dollar moves.
 - **`id` is made on the phone**, as for transactions: a retry is a `200` with the stored alert, a used id `409 ALERT_ID_TAKEN`.
 - **When it fires:** the first live price at or past the target. A jump over the target in one trade counts ("above 70,000" fires when the price goes 69,900 → 70,300). An alert made while its condition already holds fires within a second.

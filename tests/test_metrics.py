@@ -279,3 +279,59 @@ def test_every_worker_job_is_measured_and_keeps_its_name():
         assert hasattr(coroutine, "__wrapped__"), coroutine
         assert coroutine.__name__ == coroutine.__wrapped__.__name__
         assert coroutine.__qualname__ == coroutine.__wrapped__.__qualname__
+
+
+# ------------------------------------------------------------------ Phase 8B: garbage collection
+
+
+def test_every_garbage_collection_is_timed_by_generation():
+    """ct_gc_pause_seconds: the 200 ms stops the load test found, visible in Prometheus."""
+    import gc
+
+    def count(generation: str) -> float:
+        for line in render()[0].decode().splitlines():
+            if line.startswith(f'ct_gc_pause_seconds_count{{generation="{generation}"}}'):
+                return float(line.split()[-1])
+        raise AssertionError("ct_gc_pause_seconds is missing")
+
+    # Rendering /metrics allocates thousands of objects, enough for Python to
+    # run a young collection BY ITSELF between two counts. Pause the automatic
+    # collector; an explicit gc.collect() still runs (and reports) as usual.
+    gc.disable()
+    try:
+        before = count("2")
+        gc.collect()  # a full collection
+        assert count("2") == before + 1
+        young = count("0")
+        gc.collect(0)
+        assert count("0") == young + 1
+    finally:
+        gc.enable()
+
+
+def test_gc_tuning_raises_the_young_threshold_and_freezes_the_startup_heap(monkeypatch):
+    import gc
+
+    from app.core.config import settings
+    from app.core.gc_tuning import tune_gc
+
+    original = gc.get_threshold()
+    monkeypatch.setattr(settings, "gc_young_threshold", 20_000)
+    monkeypatch.setattr(settings, "gc_freeze", True)
+    try:
+        tune_gc("test")
+        assert gc.get_threshold() == (20_000, original[1], original[2])
+        assert gc.get_freeze_count() > 10_000  # this process's modules, at least
+    finally:
+        gc.unfreeze()
+        gc.set_threshold(*original)
+
+
+def test_gc_tuning_is_off_unless_asked():
+    import gc
+
+    from app.core.gc_tuning import tune_gc
+
+    original = gc.get_threshold()
+    tune_gc("test")
+    assert (gc.get_threshold(), gc.get_freeze_count()) == (original, 0)
