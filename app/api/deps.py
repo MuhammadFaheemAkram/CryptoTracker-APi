@@ -31,6 +31,7 @@ from app.models import User
 from app.repositories import UserRepository
 from app.core.redis_client import get_redis_bytes
 from app.services import AuthService, MarketService, MeService
+from app.services.alert_service import AlertService, NotificationService
 from app.services.chart_service import ChartService
 from app.services.portfolio_history import PortfolioHistoryService
 from app.services.portfolio_service import PortfolioService
@@ -129,3 +130,18 @@ async def get_portfolio_history_service(db: DbSession, user: CurrentUser) -> Por
 
 PortfolioServiceDep = Annotated[PortfolioService, Depends(get_portfolio_service)]
 PortfolioHistoryServiceDep = Annotated[PortfolioHistoryService, Depends(get_portfolio_history_service)]
+
+
+# ------------------------------------------------------------------ alerts (Phase 7A)
+
+
+async def get_alert_service(db: DbSession, user: CurrentUser) -> AlertService:
+    return AlertService(db, user)
+
+
+async def get_notification_service(db: DbSession, user: CurrentUser) -> NotificationService:
+    return NotificationService(db, user)
+
+
+AlertServiceDep = Annotated[AlertService, Depends(get_alert_service)]
+NotificationServiceDep = Annotated[NotificationService, Depends(get_notification_service)]

@@ -14,18 +14,15 @@ Any write that would make a coin's balance negative at ANY moment is
 409 INSUFFICIENT_BALANCE (app/domain/ledger.py says why "at any moment").
 """
 
-import base64
-import binascii
 import uuid
-from datetime import datetime
 from decimal import Decimal, localcontext
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, Response, status
 
+from app.api.cursors import decode_cursor, encode_cursor
 from app.api.deps import PortfolioHistoryServiceDep, PortfolioServiceDep, SettingsServiceDep
 from app.api.openapi_errors import errors
-from app.core.exceptions import BusinessRuleError
 from app.domain.ledger import ZERO, money, percent
 from app.domain.money import MONEY_CONTEXT
 from app.schemas.account import CoinIdText, CurrencyCode
@@ -41,6 +38,7 @@ from app.schemas.portfolio import (
     TransactionResponse,
     TransactionUpdate,
 )
+from app.schemas.common import sent_fields
 from app.services.portfolio_service import HoldingImport, PortfolioReport, TransactionData
 
 router = APIRouter(prefix="/me/portfolio", tags=["Portfolio"])
@@ -138,7 +136,7 @@ async def read_transaction(transaction_id: TransactionId, service: PortfolioServ
 @router.patch("/transactions/{transaction_id}", response_model=TransactionResponse, responses=errors(404, 409))
 async def update_transaction(transaction_id: TransactionId, body: TransactionUpdate, service: PortfolioServiceDep):
     """Only the fields sent change. A change of currency or time takes that day's rate."""
-    changes = body.model_dump(exclude_unset=True)
+    changes = sent_fields(body)
     return await service.update(transaction_id, changes)
 
 
@@ -172,24 +170,6 @@ async def import_holdings(body: PortfolioImportRequest, service: PortfolioServic
 
 
 # ------------------------------------------------------------------ helpers
-
-
-def encode_cursor(after: tuple[datetime, uuid.UUID]) -> str:
-    """An opaque cursor: the phone passes it back, never builds or reads it."""
-    raw = f"{after[0].isoformat()}|{after[1]}".encode()
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
-    try:
-        padded = cursor + "=" * (-len(cursor) % 4)
-        moment, transaction_id = base64.urlsafe_b64decode(padded).decode().split("|")
-        at = datetime.fromisoformat(moment)
-        if at.tzinfo is None:
-            raise ValueError("naive")
-        return at, uuid.UUID(transaction_id)
-    except (ValueError, binascii.Error, UnicodeDecodeError):
-        raise BusinessRuleError("That cursor isn't one this API gave out.") from None
 
 
 def portfolio_body(report: PortfolioReport) -> dict:

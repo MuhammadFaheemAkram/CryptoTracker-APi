@@ -12,6 +12,9 @@ THE MARKET ENGINE: what the leader does while it leads.
       watch      every 1 s:    is the advisory lock still ours?
       reference  every 60 s:   each coin's price 24 hours ago, from the
                                minute candles (the 24 h change, Phase 5)
+      alerts     every 250 ms: the alerts that prices fired -> PostgreSQL,
+                               and what the API changed (Phase 7A,
+                               app/ingester/alerts.py)
       catalogue  every 60 s:   did the coins or their sources change (the
                                worker listed a coin, found a renamed symbol
                                on Coinbase)? Then the feeds are REBUILT in
@@ -52,6 +55,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core import clock
+from app.ingester.alerts import AlertWatcher
 from app.ingester.candle_store import PartitionGuard, load_reference_24h, save_candles
 from app.ingester.leader import LeaderLock
 from app.ingester.quote_store import CatalogueCoin, catalogue_fingerprint, load_catalogue, load_quotes, save_quotes
@@ -99,6 +103,8 @@ class MarketEngine:
         catalogue_check_seconds: float = 60.0,
         partition_guard: PartitionGuard | None = None,
         reference_interval_seconds: float = 60.0,
+        alerts: AlertWatcher | None = None,
+        alert_interval_seconds: float = 0.25,
     ):
         self.lock = lock
         self.redis = redis
@@ -113,6 +119,9 @@ class MarketEngine:
         # ingester; most engine tests leave them out).
         self.partition_guard = partition_guard
         self.reference_interval_seconds = reference_interval_seconds
+        # Phase 7A: the alert engine (the real ingester; most engine tests leave it out).
+        self.alerts = alerts
+        self.alert_interval_seconds = alert_interval_seconds
         self.candles: CandleBuilder | None = None
         self.candles_written = 0
         self.state: MarketState | None = None
@@ -182,6 +191,9 @@ class MarketEngine:
         )
         self.state.mark_all_for_publish()
         self.state.mark_all_for_persist()
+        if self.alerts is not None:
+            await self.alerts.start(self.state)
+            self.state.on_price = self.alerts.on_quote
         if self.partition_guard is not None:
             today = self.now().date()
             await self.partition_guard.ensure({today - timedelta(days=1), today})
@@ -301,6 +313,8 @@ class MarketEngine:
         ]
         if self.partition_guard is not None:
             loops.append(asyncio.create_task(self._every(self.reference_interval_seconds, self.refresh_reference, stop), name="reference"))
+        if self.alerts is not None:
+            loops.append(asyncio.create_task(self._every(self.alert_interval_seconds, self.alerts.step, stop), name="alerts"))
         stopper = asyncio.create_task(stop.wait(), name="stop")
         workers = [consume] + loops
         try:
@@ -327,9 +341,11 @@ class MarketEngine:
                 task.cancel()
             await asyncio.gather(*workers, stopper, return_exceptions=True)
 
-        # Hand over the exact last prices.
+        # Hand over the exact last prices, and the alerts they fired.
         await self.publish()
         await self.persist()
+        if self.alerts is not None:
+            await self.alerts.flush()
         logger.info("Stopped leading (term %s) after seq %s.", self.term, state.last_seq)
 
     async def _consume(self) -> None:
@@ -396,6 +412,8 @@ class MarketEngine:
                 "Candles: %s prices -> %s minute rows written; %s coins with a 24 h reference.",
                 self.candles.prices, self.candles_written, len(state.reference_24h),
             )
+        if self.alerts is not None:
+            logger.info("Alerts: %s.", self.alerts.summary())
         summary = getattr(self.feed, "summary", None)
         if summary is not None:
             logger.info("Feeds: %s.", summary())

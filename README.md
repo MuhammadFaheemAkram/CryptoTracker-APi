@@ -13,7 +13,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 4 committed (`38867b8`): the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
 - Phase 5 committed (`ba2d520`): candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
 - Phase 6A committed (`2db6af1`): your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`).
-- **Phase 6B built, waiting for review:** the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
+- Phase 6B committed (`1640ab2`): the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
+- **Phase 7A built, waiting for review:** price alerts (Phase 7 split: 7A alerts and in-app notifications, 7B push and the stream's `alert` message). Above / below a price in your own currency, or a 24 h move; one-time or repeating with a margin; checked in the leading ingester against every fresh price (3.5 µs against 100,000 alerts), fired exactly once by one conditional statement that also writes the notification; never from stale or seed prices. Findings and numbers: [docs/PHASE_7A_SUMMARY.md](docs/PHASE_7A_SUMMARY.md).
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -121,6 +122,16 @@ curl -s -X POST http://127.0.0.1:8016/v1/me/portfolio/transactions -H "Authoriza
 curl -s "http://127.0.0.1:8016/v1/me/portfolio?currency=EUR" -H "Authorization: Bearer $TOKEN"
 ```
 
+A price alert (Phase 7A): "tell me when Bitcoin goes above €65,000", then what your alerts said:
+
+```bash
+curl -s -X POST http://127.0.0.1:8016/v1/me/alerts -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{\"id\": \"$(uuidgen)\", \"coinId\": \"bitcoin\", \"kind\": \"PRICE_ABOVE\", \"price\": \"65000\", \"currency\": \"EUR\"}"
+```
+
+```bash
+curl -s http://127.0.0.1:8016/v1/me/notifications -H "Authorization: Bearer $TOKEN"
+```
+
 A chart (Phase 5): the last hour of minutes, then a year of days:
 
 ```bash
@@ -185,7 +196,7 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–6B)
+## API (Phases 1–7A)
 
 | Call | Login | What |
 | --- | --- | --- |
@@ -210,6 +221,9 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 | `POST /v1/me/portfolio/import` | yes | the phone's holdings at first sign-in, each a BUY; idempotent |
 | `GET /v1/me/portfolio?currency=` | yes | positions: FIFO cost basis, realized / unrealized P/L, allocation, 24 h change |
 | `GET /v1/me/portfolio/history?range=&currency=` | yes | the value over time (`1D`…`ALL`), cached until the next bucket |
+| `GET /v1/me/alerts` · `POST …` | yes | your price alerts (Phase 7A): `PRICE_ABOVE` / `PRICE_BELOW` (`price` + `currency`), `CHANGE_UP` / `CHANGE_DOWN` (`percent`); 201 · 200 a retry · `ALERT_ID_TAKEN`, `ALERTS_FULL` (50) |
+| `GET` · `PATCH` · `DELETE /v1/me/alerts/{id}` | yes | one alert; a new target or `status: ACTIVE` arms it again; `PAUSED`; delete is 204 always |
+| `GET /v1/me/notifications?limit=&cursor=` | yes | what your alerts said, newest first, + `unreadCount`; `POST …/{id}/read`, `POST …/read-all` |
 | `GET /v1/me/settings` · `PATCH …` | yes | `{currency: USD/EUR/GBP/JPY, appearance: SYSTEM/LIGHT/DARK}`; send only what changed |
 | `GET /health` · `GET /ready` | no | liveness / readiness (503 only when PostgreSQL is down); `redis` and `market` (`live` / `stale` / `unknown`) shown |
 
@@ -225,7 +239,7 @@ app/
   data/
     coins_seed.json            the starting market: the apps' 32 coins (iOS's file + Android's SHIB week)
   api/
-    router.py                  /v1: auth, me, market, fx, watchlist, settings, portfolio
+    router.py                  /v1: auth, me, market, fx, watchlist, settings, portfolio, alerts
     deps.py                    get_current_user (JWT), the services
     openapi_errors.py          every error a route can return, documented in /openapi.json
     routes/
@@ -235,6 +249,8 @@ app/
       watchlist.py, settings.py   /v1/me/watchlist, /v1/me/settings (Phase 6A)
       fx.py                    GET /v1/fx: the ECB's rates on a day, public and cacheable (Phase 6A)
       portfolio.py             /v1/me/portfolio: the ledger, the import, positions, history (Phase 6B)
+      alerts.py                /v1/me/alerts, /v1/me/notifications (Phase 7A)
+    cursors.py                 opaque keyset cursors (transactions, notifications)
   core/
     middleware.py              request id + log line; which paths are private
     http_cache.py              content ETags, If-None-Match, 304
@@ -248,6 +264,9 @@ app/
                                ported from RoamReady)
     ledger.py                  Phase 6B, pure: FIFO lots, realized / unrealized P/L, the balance at
                                every moment
+    alert_book.py              Phase 7A, pure: every watched alert sorted per coin and currency; a
+                               price finds what it fires by binary search; hysteresis; versions
+    alert_messages.py          a firing's title, body and data ("Bitcoin above €65,000")
   integrations/                the outside world (Phase 3)
     http.py                    one way to build an HTTP client: User-Agent, timeout, certifi
     rate_limit.py              a token bucket in Redis shared by every process (+ "blocked until" on 429)
@@ -274,6 +293,10 @@ app/
     quote_store.py             the leader's PostgreSQL reads and its never-backwards upsert
     candle_store.py            the leader's minute upsert (the merge rule in SQL), the 24 h reference,
                                the partition guard (Phase 5)
+    alerts.py                  the alert engine (Phase 7A): every new price -> the book; flush every
+                               250 ms, sync every second, reload in pages every 10 minutes
+    alert_store.py             its statements: the full load in pages, the sync, ONE statement that
+                               fires alerts and writes their notifications, re-arming
     __main__.py                standby -> leader -> standby, signals
   stream/                      GET /v1/ws, the live stream to the apps (Phase 4)
     protocol.py                the messages, close codes and parsing rules (pure)
@@ -292,12 +315,14 @@ app/
     candle.py                  candles_1m (partitioned by day), candles_1h, candles_1d, candle_sync (Phase 5)
     account_data.py            watchlist_items, user_settings, fx_rates (Phase 6A)
     portfolio.py               portfolio_transactions (the ledger) + portfolios (lock + version) (Phase 6B)
+    alert.py                   price_alerts (status, armed, version) + notifications (Phase 7A)
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
     market.py                  CoinResponse, QuoteResponse, MarketCoinsResponse, MarketQuotesResponse
     account.py                 the watchlist, settings and FX shapes (Phase 6A)
     portfolio.py               transactions, the import, positions, history (Phase 6B)
+    alerts.py                  alerts and notifications (Phase 7A)
     auth.py, errors.py, health.py
   services/
     market_view.py             the API's market: catalogue every 10 s, prices from Redis, built once per batch
@@ -315,6 +340,7 @@ app/
     portfolio_service.py       the ledger's writes (one writer per person), the report in a currency,
                                provisional rates made final (Phase 6B)
     portfolio_history.py       the value over time: one SQL statement, cached with two versions (Phase 6B)
+    alert_service.py           alerts and notifications: the API writes, the ingester watches (Phase 7A)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
@@ -326,6 +352,9 @@ scripts/
   measure_candles.py           Phase 5: a million candles: chart build vs cached, pruning, writes, roll-ups
   measure_account_data.py      Phase 6A: the watchlist, settings and FX over real HTTP (a running API)
   measure_portfolio.py         Phase 6B: 10,000 transactions: the report, writes, the lock, history
+  live_portfolio.py            Phase 6B: the portfolio over real HTTP at live prices (the demo account)
+  measure_alerts.py            Phase 7A: 100,000 alerts: the book per price, the statements, latency
+  live_alerts.py               Phase 7A: alerts against the real market (the demo account)
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -342,6 +371,8 @@ tests/
   test_watchlist.py, test_settings.py, test_fx.py   Phase 6A: idempotency, order, import, locks, rates
   test_ledger.py               Phase 6B, pure: FIFO, fees, oversells at any moment, Hypothesis properties
   test_portfolio.py            Phase 6B: retries, the race, currencies, provisional rates, import, history
+  test_alert_book.py           Phase 7A, pure: the ladders, hysteresis, versions, Hypothesis vs brute force
+  test_alerts.py               Phase 7A: the API, and the engine: once, races, stale / seed prices, euros
   test_stream_protocol.py, test_stream_hub.py
   test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
                                a slow consumer, the drain, the 7 stream contract fixtures
@@ -480,6 +511,16 @@ Measured (dev server, a client on the same Mac, warm):
 - **Rates for 10,000 transactions are read once**, not probed per row (72 ms → 6.7 ms of SQL): the opposite choice to 6A's, for the same reason.
 - **Money is text, percentages are numbers,** across the whole API.
 
+**Phase 7A: price alerts**
+- **The leader checks every alert at every fresh price,** in memory: per coin and currency the armed targets are sorted, and a price fires the prefix at or below it (binary search). An armed target that is now passed was crossed, so a jump over several targets fires them all, and fired alerts leave the list.
+- **Decide in memory, confirm in the database:** a flush every 250 ms writes all of a moment's firings in ONE statement (a data-modifying CTE) that marks the alerts fired only `WHERE version = <seen> AND status = 'ACTIVE' AND armed` and writes notifications only for those. Edited, paused or deleted meanwhile: not fired. That WHERE is the exactly-once guarantee, for any number of leaders, retries or stale copies.
+- **Every write bumps the version;** the in-memory book never accepts an older one, so updates may arrive in any order.
+- **The API's changes arrive by polling the database every second** (0.2 ms), re-reading a 10 s overlap: nothing to lose, works with Redis down. (The plan said "through Redis".)
+- **Never from stale or seed prices:** loaded prices are checked only while fresh; a price that arrives already stale (a replay) is skipped. After an outage, the first fresh price is checked once.
+- **Repeating alerts re-arm past a margin** (0.5 % of the price, 1 point of a percentage), so a price wobbling on the line notifies once.
+- **Prices in the alert's own currency** at today's rate (Phase 6A's rates, refreshed every minute in the leader).
+- **The full reload goes in pages of 5,000** on an index in page order: the leader's one connection is never held for long (the lock check gives up after 2 s).
+
 ---
 
 ## Exercises
@@ -568,3 +609,13 @@ Measured (dev server, a client on the same Mac, warm):
 64. Read `HISTORY_SQL`. For 3 coins and 168 moments, how many marker rows does `events` add, and what does the running sum equal at each one?
 65. Remove the `c.bucket_start > held.at - CAST(:lookback AS interval)` line and run `scripts/measure_portfolio.py`. How many minute partitions does the 1D query open now?
 66. The Phase 6B summary's first finding went the opposite way from Phase 6A's. State the rule that explains both.
+
+**Phase 7A**
+
+67. Make "above" alerts at 101, 102 and 110 in a Python shell with `AlertBook`, then check prices 100, 105, 105, 110. Which call fires what, and why does the second 105 fire nothing?
+68. In `FIRE_SQL`, remove `AND a.version = f.version`. Which test fails, and what would a person who just moved their alert to a new price experience?
+69. Make a repeating "above" alert just over the live Bitcoin price with `scripts/live_alerts.py`'s numbers. How far must the price fall before it can fire again? Where is that number?
+70. Create an alert that is already met (above a price lower than today's). How long until `GET /me/notifications` shows it? Which two timers add up to that?
+71. Delete an alert while the ingester runs. Why does the ingester still hold it, and when does it let go? (Two answers.)
+72. Set `LOAD_PAGE_SIZE` to 100,000 and run `scripts/measure_alerts.py`. How long is the leader's connection held? At how many alerts would the lock check (2 s) fail?
+73. Change the partial index `ix_price_alerts_active` back to `coin_id` and `EXPLAIN` one page of the full load (without `ANALYZE` first). What does PostgreSQL do for each page?

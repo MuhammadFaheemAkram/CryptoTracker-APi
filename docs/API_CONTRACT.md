@@ -35,7 +35,7 @@ Every error has one shape ([`error_not_found_v1.json`](../tests/fixtures/contrac
 - `requestId` is also in the `X-Request-ID` header. Show or log it: it finds the request in the server logs.
 - `429 RATE_LIMITED` and `503 SERVER_BUSY` carry `Retry-After` (seconds).
 
-Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`. Phase 6A: `WATCHLIST_FULL`, `NOT_IN_WATCHLIST` (both 422). Phase 6B: `INSUFFICIENT_BALANCE`, `TRANSACTION_ID_TAKEN` (409); `FX_RATE_UNAVAILABLE`, `PORTFOLIO_FULL` (422).
+Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`. Phase 6A: `WATCHLIST_FULL`, `NOT_IN_WATCHLIST` (both 422). Phase 6B: `INSUFFICIENT_BALANCE`, `TRANSACTION_ID_TAKEN` (409); `FX_RATE_UNAVAILABLE`, `PORTFOLIO_FULL` (422). Phase 7A: `ALERT_ID_TAKEN` (409), `ALERTS_FULL` (422).
 
 ---
 
@@ -272,6 +272,43 @@ The history:
 - iOS has a UUID per holding. Android's ids are numbers: make a UUID per holding once, store it with the holding, and send that (a retried import must send the same ids).
 - Safe to repeat: ids already in your ledger count as `alreadyThere` and are left alone (even if edited or deleted since). `skipped` reasons: `UNKNOWN_COIN`, `ID_TAKEN`, `PORTFOLIO_FULL`, `FX_RATE_UNAVAILABLE`, `TOO_OLD`.
 
+### Price alerts (Phase 7A, login required)
+
+"Tell me when Bitcoin goes above €65,000." The server watches every alert against every live price and writes a notification when one fires, within about a second, also while every phone is asleep. (Phase 7B pushes it to the phones and sends it on the open stream.)
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/me/alerts` | | `{alerts: [...], limit}` newest first ([`alerts_v1.json`](../tests/fixtures/contract/alerts_v1.json)) |
+| `POST /v1/me/alerts` | see below | `201` the alert · `200` the same id and content again (a retry) · `409 ALERT_ID_TAKEN` · `422 ALERTS_FULL` (50), unknown coin, a target that doesn't match the kind |
+| `GET /v1/me/alerts/{id}` | | the alert · `404` |
+| `PATCH /v1/me/alerts/{id}` | only what changed: `price`, `currency`, `percent`, `repeat`, `status` (`ACTIVE` / `PAUSED`) | the alert · `404` · `422` |
+| `DELETE /v1/me/alerts/{id}` | | `204`, whether or not it existed |
+| `GET /v1/me/notifications?limit=&cursor=` | | `{notifications, unreadCount, nextCursor}` newest first ([`notifications_v1.json`](../tests/fixtures/contract/notifications_v1.json)); `limit` ≤ 100 (default 30) |
+| `POST /v1/me/notifications/{id}/read` | | the notification with `readAt` · `404` |
+| `POST /v1/me/notifications/read-all` | | `{marked}` |
+
+An alert:
+
+```json
+{"id": "00000000-0000-4000-a000-000000000001", "coinId": "bitcoin", "kind": "PRICE_ABOVE", "price": "65000", "currency": "EUR", "repeat": false}
+{"id": "00000000-0000-4000-a000-000000000003", "coinId": "solana", "kind": "CHANGE_UP", "percent": 10}
+```
+
+- **Kinds:** `PRICE_ABOVE` / `PRICE_BELOW` take `price` (text, > 0) and `currency` (default: your settings' currency); `CHANGE_UP` / `CHANGE_DOWN` take `percent` (a **number**, > 0; a fall at most 99), the 24 h change. Any other combination is a `422`.
+- **A price is judged in the alert's own currency** at today's rate: "above €65,000" stays euros when the dollar moves.
+- **`id` is made on the phone**, as for transactions: a retry is a `200` with the stored alert, a used id `409 ALERT_ID_TAKEN`.
+- **When it fires:** the first live price at or past the target. A jump over the target in one trade counts ("above 70,000" fires when the price goes 69,900 → 70,300). An alert made while its condition already holds fires within a second.
+- **`status`:** `ACTIVE` (watched), `PAUSED`, `TRIGGERED` (a one-time alert that fired: done). A new target or `status: ACTIVE` watches it again.
+- **`repeat: true`** fires every time the price comes back to the line, but only after it moved back past it by a margin (0.5 % of the price, 1 point of a percentage): `armed: false` means "fired, waiting for the price to move back". A price wobbling on the line notifies once.
+- **Never from stale prices:** only prices that arrive fresh are checked (not the prices loaded after a server restart, not a replay of old trades). After an outage the first fresh price is checked once.
+- The coin and the kind can't be edited: delete and create.
+
+A notification:
+
+- `title` and `body` are written by the server, ready to show ("Bitcoin above €65,000" / "BTC is at €65,120.40 (+3.12% in 24 h).": a push notification can't be formatted by the app).
+- `data` has the same facts as values, for the app's own list: `alertId`, `alertKind`, `coinId`, `currency`, `target` (text) or `targetPct`, `value` (text, the price that fired it, in `currency`), `change24hPct`, `priceUsd`. Tapping it opens Coin Detail for `coinId`.
+- `quotedAt`: when the price that fired it was true (the exchange's time). `alertId` is `null` once the alert is deleted; the notification stays.
+
 ---
 
 ## For the app phases (7A)
@@ -284,4 +321,5 @@ The history:
 - The stream (Phase 4): decode its seven message types from the `stream_*_v1.json` fixtures; ignore unknown `type`s and fields. Snapshot replaces, quotes apply. Paused = `unsubscribe`.
 - The portfolio (Phase 6B): decode `portfolio_transaction_v1.json`, `portfolio_v1.json`, `portfolio_history_v1.json`. The holding editor becomes a transaction editor (Buy / Sell / Transfer in, fee, currency, date); Room / SwiftData keep the transactions as the offline copy, and unsent creates keep their ids. Money from the API is `BigDecimal` / `Decimal`; percentages are plain numbers.
 - Your data (Phase 6A): decode `me_watchlist_v1.json`, `me_settings_v1.json`, `fx_v1.json`. Android's watchlist becomes the server's order (newest first is available with `"position": "TOP"`); iOS's `sortIndex` is set from the array index after each answer.
+- Price alerts (Phase 7A, used by the apps' 7B): decode `alerts_v1.json` and `notifications_v1.json`. The alerts screen creates with a phone-made id; show `armed: false` as "waiting for the price to move back"; a notification's `data.coinId` opens Coin Detail.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

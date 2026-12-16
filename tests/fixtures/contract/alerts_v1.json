@@ -1,0 +1,73 @@
+{
+  "alerts": [
+    {
+      "id": "00000000-0000-4000-a000-000000000004",
+      "coinId": "dogecoin",
+      "kind": "CHANGE_DOWN",
+      "price": null,
+      "currency": null,
+      "percent": 7.5,
+      "repeat": false,
+      "status": "PAUSED",
+      "armed": true,
+      "triggerCount": 0,
+      "lastTriggeredAt": null,
+      "lastTriggeredPrice": null,
+      "lastTriggeredPct": null,
+      "createdAt": "2026-12-13T12:00:30.000Z",
+      "updatedAt": "2026-12-13T12:00:30.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-a000-000000000003",
+      "coinId": "solana",
+      "kind": "CHANGE_UP",
+      "price": null,
+      "currency": null,
+      "percent": 10.0,
+      "repeat": false,
+      "status": "ACTIVE",
+      "armed": true,
+      "triggerCount": 0,
+      "lastTriggeredAt": null,
+      "lastTriggeredPrice": null,
+      "lastTriggeredPct": null,
+      "createdAt": "2026-12-13T12:00:30.000Z",
+      "updatedAt": "2026-12-13T12:00:30.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-a000-000000000002",
+      "coinId": "ethereum",
+      "kind": "PRICE_BELOW",
+      "price": "3000.5",
+      "currency": "USD",
+      "percent": null,
+      "repeat": true,
+      "status": "ACTIVE",
+      "armed": true,
+      "triggerCount": 0,
+      "lastTriggeredAt": null,
+      "lastTriggeredPrice": null,
+      "lastTriggeredPct": null,
+      "createdAt": "2026-12-13T12:00:30.000Z",
+      "updatedAt": "2026-12-13T12:00:30.000Z"
+    },
+    {
+      "id": "00000000-0000-4000-a000-000000000001",
+      "coinId": "bitcoin",
+      "kind": "PRICE_ABOVE",
+      "price": "65000",
+      "currency": "EUR",
+      "percent": null,
+      "repeat": false,
+      "status": "TRIGGERED",
+      "armed": false,
+      "triggerCount": 1,
+      "lastTriggeredAt": "2026-12-13T12:00:30.000Z",
+      "lastTriggeredPrice": "65120.4",
+      "lastTriggeredPct": null,
+      "createdAt": "2026-12-13T12:00:30.000Z",
+      "updatedAt": "2026-12-13T12:00:30.000Z"
+    }
+  ],
+  "limit": 50
+}

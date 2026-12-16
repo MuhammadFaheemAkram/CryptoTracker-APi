@@ -100,3 +100,18 @@ DecimalTextIn = Annotated[
     PlainSerializer(decimal_to_text, return_type=str),
     WithJsonSchema({"type": "string", "pattern": DECIMAL_TEXT_PATTERN, "examples": ["0.25"]}),
 ]
+
+
+def sent_fields(model: BaseModel) -> dict:
+    """
+    A PATCH body's fields that the phone SENT, as Python values (Decimal,
+    datetime...). Not model_dump(exclude_unset=True): that runs the
+    serializers, so money arrives as TEXT ("105"), which never equals the
+    stored Decimal (found in Phase 7A: every unchanged PATCH bumped the
+    alert's version; Phase 6B's transactions only worked because asyncpg
+    accepts text for a numeric column).
+    """
+    fields = {}
+    for name in model.model_fields_set:
+        fields[name] = getattr(model, name)
+    return fields

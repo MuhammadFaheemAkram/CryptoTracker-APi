@@ -185,6 +185,48 @@ async def test_the_portfolio_history_is_exactly_the_v1_fixture(user_client, mark
     check_against_fixture("portfolio_history_v1.json", response.json())
 
 
+async def add_contract_alerts(user_client) -> None:
+    """One alert of each kind; the euro one has fired once (a fixed notification id)."""
+    from app.core import clock
+    from app.domain.alert_book import Firing
+    from app.domain.alert_messages import alert_message
+    from app.ingester.alert_store import FireRequest, fire, load_alerts
+    from tests.test_alerts import PlainConnection
+
+    bodies = [
+        {"id": "00000000-0000-4000-a000-000000000001", "coinId": "bitcoin", "kind": "PRICE_ABOVE",
+         "price": "65000", "currency": "EUR"},
+        {"id": "00000000-0000-4000-a000-000000000002", "coinId": "ethereum", "kind": "PRICE_BELOW",
+         "price": "3000.5", "currency": "USD", "repeat": True},
+        {"id": "00000000-0000-4000-a000-000000000003", "coinId": "solana", "kind": "CHANGE_UP", "percent": 10},
+        {"id": "00000000-0000-4000-a000-000000000004", "coinId": "dogecoin", "kind": "CHANGE_DOWN", "percent": 7.5},
+    ]
+    for body in bodies:
+        response = await user_client.post(f"{API}/me/alerts", json=body)
+        assert response.status_code == 201, response.text
+    paused = await user_client.patch(f"{API}/me/alerts/00000000-0000-4000-a000-000000000004", json={"status": "PAUSED"})
+    assert paused.status_code == 200
+    runner = PlainConnection()
+    for watched in await load_alerts(runner):
+        if watched.coin_id == "bitcoin":
+            value = Decimal("65120.4")
+            title, text, data = alert_message(Firing(watched, value), Decimal("70459.75"), 3.12)
+            request = FireRequest(watched, value, uuid.UUID(int=99), title, text, data, FROZEN_NOW)
+            assert len(await fire(runner, [request], clock.utc_now())) == 1
+
+
+async def test_the_alerts_are_exactly_the_v1_fixture(user_client, market):
+    await add_contract_alerts(user_client)
+    response = await user_client.get(f"{API}/me/alerts")
+    check_against_fixture("alerts_v1.json", response.json())
+
+
+async def test_the_notifications_are_exactly_the_v1_fixture(user_client, market):
+    await add_contract_alerts(user_client)
+    response = await user_client.get(f"{API}/me/notifications")
+    check_against_fixture("notifications_v1.json", response.json())
+
+
 async def test_the_error_shape_is_the_v1_fixture(client, market):
     response = await client.get(f"{API}/market/coins/bitcoin2", headers={"X-Request-ID": "contract-example"})
     check_against_fixture("error_not_found_v1.json", response.json())

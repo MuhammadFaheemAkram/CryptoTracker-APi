@@ -27,11 +27,13 @@ import signal
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.core import clock
 from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.redis_client import make_redis
 from app.core.database import create_db_engine
 from app.ingester.candle_store import PartitionGuard
+from app.ingester.alerts import AlertWatcher
 from app.ingester.engine import MarketEngine
 from app.ingester.feeds import LiveClients, make_feed_factory, open_live_clients, primary_sources_for_settings
 from app.ingester.leader import LeaderLock, LeadershipLost
@@ -76,6 +78,13 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                 primary_sources=primary_sources_for_settings,
                 catalogue_check_seconds=settings.catalogue_check_seconds,
                 partition_guard=partition_guard,
+                alerts=AlertWatcher(
+                    lock,
+                    now=lambda: clock.utc_now(),
+                    sync_seconds=settings.alert_sync_seconds,
+                    reload_seconds=settings.alert_reload_seconds,
+                ),
+                alert_interval_seconds=settings.alert_interval_ms / 1000,
             )
             try:
                 await engine.run(stop)

@@ -23,6 +23,7 @@ The codes (Phase 1; later phases add theirs here):
 Phase 6A: WATCHLIST_FULL (422), NOT_IN_WATCHLIST (422)
 Phase 6B: INSUFFICIENT_BALANCE (409), TRANSACTION_ID_TAKEN (409),
           FX_RATE_UNAVAILABLE (422), PORTFOLIO_FULL (422)
+Phase 7A: ALERT_ID_TAKEN (409), ALERTS_FULL (422)
 
 WHY SPECIFIC CODES? The phone shouldn't parse English text to know which
 field to mark red. `code` is the contract; `detail` is for people.
@@ -140,6 +141,18 @@ class PortfolioFullError(BusinessRuleError):
     """One transaction more than settings.portfolio_max_transactions allows."""
 
     code = "PORTFOLIO_FULL"
+
+
+class AlertIdTakenError(ConflictError):
+    """The id of a new alert names another alert (or different content: a retry must be identical)."""
+
+    code = "ALERT_ID_TAKEN"
+
+
+class AlertsFullError(BusinessRuleError):
+    """The most alerts one person may have (settings.alerts_max_per_user)."""
+
+    code = "ALERTS_FULL"
 
 
 class EmailTakenError(ConflictError):

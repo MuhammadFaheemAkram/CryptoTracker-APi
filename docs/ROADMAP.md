@@ -63,7 +63,7 @@
 
   366 tests (+ 3 opt-in live), mutation check 29/29. Live: 12,648 rates in 1.9 s; watchlist and settings endpoints 1.9–3.1 ms; 40 concurrent drags from two phones all consistent; our EUR price 0.24 % from Coinbase's BTC-EUR (the old "€ on the dollar price": 7 %). The live check found `DISTINCT ON` sorting the whole rates table (GET /fx 12.6 ms → 2.0 ms with per-currency index probes). See [PHASE_6A_SUMMARY.md](PHASE_6A_SUMMARY.md).
   - **Changed in Phase 6A:** the watchlist API sends no positions (the array's order is the order); moves name the coin it follows, not an index. A new star's place is settled (end, or `TOP`). Appearance syncs, as planned (RoamReady kept it per device; the apps may keep a local override).
-- **Phase 6B built** (2026-12-16), waiting for review:
+- **Phase 6B committed** (`1640ab2`, 2026-12-16):
   - the ledger: BUY / SELL / TRANSFER_IN with fee, currency and time; ids made on the phone (a retry answers 200, a used id 409); soft delete; keyset pages; the one-time import of the phone's holdings (each a BUY, default USD);
   - FIFO positions (`app/domain/ledger.py`, pure, Hypothesis): cost basis, realized / unrealized P/L, average cost; `409 INSUFFICIENT_BALANCE` at ANY moment (sales, edits, deletes), with a race test that fails without the per-person lock (`portfolios`: lock + cache version in one upsert);
   - currencies: each transaction keeps its day's rate (`usd_rate`, `rate_date`); costs at their own day's rate, values at today's; provisional rates made final by the worker's FX job;
@@ -71,7 +71,14 @@
 
   422 tests (+ 3 opt-in live), mutation check 35/35 (six tests added for what it found). At the 10,000-transaction limit: report 49–56 ms, history 46–74 ms built / 4 ms cached, 172 serialized writes/s for one person. Live: two phones selling the same coin `[201, 409]`; the EUR value equal to public quotes × `/fx`. Found: a rate probe per transaction (72 ms → 6.7 ms by reading the rates once); Hypothesis caught the 28-digit trap in the test's own sums; a rollback expiring the user object. See [PHASE_6B_SUMMARY.md](PHASE_6B_SUMMARY.md).
   - **Changed in Phase 6B:** `TRANSFER_IN` has a price (what the coins were worth; 0 for an airdrop) and its fee counts as cost; the type and coin of a transaction can't be edited (delete and create); `deleted_at` is a soft delete with the id kept spent; percentages are JSON numbers, money text; history ranges are the charts' minus LIVE, default 1M.
-- **Phase 7 next:** price alerts and push notifications.
+- **Phase 7A built** (2026-12-16), waiting for review (Phase 7 split like Phase 6: 7A the alerts and in-app notifications, 7B devices, FCM push and the stream's `alert` message):
+  - `price_alerts` (PRICE_ABOVE / PRICE_BELOW in the alert's own currency, CHANGE_UP / CHANGE_DOWN on the 24 h change; one-time or repeating; ACTIVE / PAUSED / TRIGGERED; `armed`; `version`) and `notifications`; `GET|POST /me/alerts`, `GET|PATCH|DELETE /me/alerts/{id}`, `GET /me/notifications` (+ read, read-all); ids made on the phone;
+  - the alert engine in the leading ingester: an in-memory book, sorted per coin and currency (`app/domain/alert_book.py`, Hypothesis against brute force); every new price is checked (held fat fingers never are); a flush every 250 ms fires a moment's alerts in ONE statement that also writes the notifications, only `WHERE version = <seen> AND status = 'ACTIVE' AND armed`;
+  - re-arming with a margin (0.5 % / 1 point); never from stale or seed prices; changes from the API by polling every second; the full reload in pages of 5,000.
+
+  468 tests (+ 3 opt-in live), mutation check 38/38 (three tests added for what it found). 100,000 alerts: 3.5 µs per price (looping over one coin's alerts: 150 µs); firing 2,000 in one statement 47 ms; price → notification committed p50 177 ms. Live: alerts already met fired within ~1 s of the POST; 9 real crossings, the exchange's time → committed p50 293 ms; every one-time alert exactly once. Found: `model_dump()` turned PATCH prices into text (every unchanged PATCH was a change; 6B's PATCH fixed too); the full reload held the leader's one connection for 370 ms (pages); a partial index in the wrong order and a stale estimate (pages and re-arming). See [PHASE_7A_SUMMARY.md](PHASE_7A_SUMMARY.md).
+  - **Changed in Phase 7A:** the kinds are four (`CHANGE_24H ±N` became `CHANGE_UP` / `CHANGE_DOWN` with a positive percent); price alerts have a currency; `alert_events` merged into `notifications` (each firing is one notification); the ingester polls the database for changes instead of a Redis message; an alert made while its condition holds fires at once.
+- **Phase 7B next:** devices (FCM tokens, as in ConnectHub), the outbox row in the firing statement, the worker's FCM delivery, the stream's `auth` / `alert` messages; measured trigger → push sent.
 
 ---
 

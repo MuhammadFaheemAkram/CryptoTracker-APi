@@ -6,6 +6,7 @@ Alembic's autogenerate and the tests' create_all() read.
 """
 
 from app.models.account_data import FxRate, UserSettings, WatchlistItem
+from app.models.alert import Notification, PriceAlert
 from app.models.portfolio import Portfolio, PortfolioTransaction
 from app.models.base import Base
 from app.models.candle import MINUTE_PARTITION_PREFIX, CandleSync, DayCandle, HourCandle, MinuteCandle
@@ -21,6 +22,8 @@ __all__ = [
     "WatchlistItem",
     "Portfolio",
     "PortfolioTransaction",
+    "Notification",
+    "PriceAlert",
     "CandleSync",
     "DayCandle",
     "HourCandle",

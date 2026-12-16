@@ -267,3 +267,29 @@ A euro purchase entered at 10:00 can only get yesterday's rate: the ECB publishe
 
 ### Keyset pagination
 `OFFSET 50` re-reads 50 rows and shifts when a transaction is added while you scroll. The next page starts after the last row's `(executed_at, id)` instead: a row comparison served by the index, stable under inserts. The cursor is opaque: the phone passes it back and never builds one.
+
+---
+
+## Phase 7A: Price Alerts That Fire Once
+
+### A sorted list instead of a loop
+"Which of 100,000 alerts does this price fire?" is a loop if the alerts are a list, and a binary search if they are sorted by target. Per coin and currency, the armed "rises to" targets are kept in order; every target at or below the new price fires, and that's a prefix of the list (`bisect_right`). Measured: 3.5 µs per price against 100,000 alerts, against 138 µs to loop over one coin's 3,125. Android analogy: a Room index turns a scan into a lookup; `app/domain/alert_book.py` is that index, in memory.
+
+### Why "every armed target at or below the price" catches jumps
+An armed alert's condition was false when it was armed. So if its target is now at or below the price, the price crossed it, however big the move: 69,900 → 70,300 in one trade fires "above 70,000" and "above 70,200". Each fired alert leaves the list, so the next price can't fire it again. There's no "previous price" to keep.
+
+### Decide in memory, confirm in the database
+The tick path only decides (microseconds); a flush every 250 ms writes every firing of that moment in ONE statement: a data-modifying CTE that updates the alerts `WHERE version = <the version the engine saw> AND status = 'ACTIVE' AND armed` and inserts a notification only for the rows that matched. An alert edited, paused or deleted a millisecond earlier doesn't match, so nothing fires. Two leaders, a retry or a stale copy all end at that WHERE: that's what "exactly once" means here.
+
+### Versions make every update order-independent
+Every write to an alert bumps its version, and the in-memory book never lets an older version replace a newer one. So it doesn't matter whether the sync's re-read or a firing's result arrives first; and a firing refused at version 3 doesn't erase version 4 that the sync already brought.
+
+### Polling the truth instead of a message bus
+The ingester asks PostgreSQL "what changed in the last ~11 s?" every second (0.15 ms on 100,000 rows). Re-reading an overlap covers transactions that committed out of order, and versions make re-reading harmless. A pub/sub message can be lost; a poll of the truth can't. A deleted alert can't be seen by a poll, so it stays in memory until it would fire, and the firing finds no row.
+
+### Hysteresis
+A repeating "above 65,000" with a price wobbling 64,999 / 65,001 would notify every second. After firing, it waits until the price falls back to 65,000 − 0.5 % before it can fire again. Thermostats do the same.
+
+### Never hold the one connection long
+The leader has ONE connection, and the lock check waits for it and gives up after 2 s. The full reload of 100,000 alerts in one query held it for 370 ms: at ~550,000 alerts the leader would have stepped down every 10 minutes. Now it loads pages of 5,000 (≈ 21 ms each) on an index that matches the page order, with the event loop free between pages.
+

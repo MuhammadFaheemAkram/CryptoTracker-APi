@@ -72,6 +72,12 @@ an unchanged quote is marked again once its last SENT version is 15 s old:
 its updatedAt reaches phones at least every 15 s, and "stale" only ever
 means "we really don't know".
 
+ALERTS (Phase 7A)
+Every NEW price the market stores goes to `on_price` (the alert engine),
+the held tick of a confirmed jump included: if Bitcoin really was at
+70,500 for a moment, "above 70,400" fires, even though the confirming tick
+brought it back to 70,300.
+
 CANDLES (Phase 5)
 Every price the market ACCEPTS (stored, not a repeat) also goes to the
 leader's CandleBuilder (app/market/candles.py), so the history is exactly
@@ -161,6 +167,10 @@ class MarketState:
         self._stale_after = stale_after
         # Phase 5: accepted prices -> minute candles; the price 24 hours ago, per coin.
         self.candles = candles
+        # Phase 7A: called with every NEW price the market stores (the alert
+        # engine, app/ingester/alerts.py). Not for an unchanged price, and
+        # never for a held or refused tick.
+        self.on_price: Callable[[LiveQuote], None] | None = None
         self.reference_24h: dict[str, Decimal] = {}
         # The sequence number of the last batch written to Redis (or the
         # floor a new leader starts from). See app/market/snapshot.py.
@@ -320,7 +330,7 @@ class MarketState:
                 return True
             return False
 
-        self.quotes[coin_id] = LiveQuote(
+        quote = LiveQuote(
             coin_id=coin_id,
             price=tick.price,
             change_24h_pct=change,
@@ -328,8 +338,11 @@ class MarketState:
             quoted_at=tick.exchange_time,
             received_at=received_at,
         )
+        self.quotes[coin_id] = quote
         self._mark(coin_id, tick.exchange_time)
         self.applied = self.applied + 1
+        if self.on_price is not None:
+            self.on_price(quote)
         return True
 
     def _mark(self, coin_id: str, quoted_at: datetime) -> None:

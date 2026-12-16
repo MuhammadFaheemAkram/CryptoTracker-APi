@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.6.1"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.7.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -251,6 +251,16 @@ class Settings(BaseSettings):
     # How many days back the worker looks for transactions whose FX rate was
     # provisional (entered before the ECB published that day's rate).
     portfolio_refix_days: int = Field(default=14, ge=1, le=60)
+
+    # --- Phase 7A: price alerts (app/ingester/alerts.py) -------------------------
+    # Alerts per person (any status). A phone's alert list, not a trading bot.
+    alerts_max_per_user: int = Field(default=50, ge=1, le=1_000)
+    # The leader writes what prices fired this often (one statement per moment).
+    alert_interval_ms: int = Field(default=250, ge=10, le=5_000)
+    # ... looks for alerts the API changed this often (one indexed query) ...
+    alert_sync_seconds: float = Field(default=1.0, gt=0, le=60)
+    # ... and reloads the whole book this often (removes deleted alerts it still holds).
+    alert_reload_seconds: float = Field(default=600.0, gt=0)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"
