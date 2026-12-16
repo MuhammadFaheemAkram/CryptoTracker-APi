@@ -39,6 +39,7 @@ Android analogy: a Repository with a Room cache that a WorkManager job
 refreshes; readers never call the network.
 """
 
+import bisect
 import logging
 from datetime import date, timedelta
 from decimal import Decimal
@@ -139,3 +140,51 @@ async def refresh_rates(db: AsyncSession, client: FrankfurterClient, today: date
         added = added + len(result.all())
     await db.commit()
     return added
+
+
+class RateTimeline:
+    """
+    One currency's published rates, loaded ONCE, in order; rate_on(day) =
+    the last one on or before the day (binary search). For many lookups:
+    the portfolio's 10,000 transactions, the history's 366 points.
+
+        Found measuring Phase 6B: a LATERAL probe per transaction (6A's
+        lesson, applied once too often) cost 0.007 ms × 10,000 = 72 ms.
+        Reading the currency's ~4,200 rows since 2010 is one index range
+        scan; the lookups then happen in memory.
+    """
+
+    def __init__(self, days: list[date], rates: list[Decimal], fixed: Decimal | None = None):
+        self.days = days
+        self.rates = rates
+        self.fixed = fixed  # USD: always 1, nothing loaded
+
+    def rate_on(self, day: date) -> Decimal | None:
+        if self.fixed is not None:
+            return self.fixed
+        index = bisect.bisect_right(self.days, day) - 1
+        if index < 0:
+            return None
+        return self.rates[index]
+
+    @property
+    def is_empty(self) -> bool:
+        return self.fixed is None and not self.days
+
+
+async def rate_timeline(db: AsyncSession, currency: str, first: date, last: date) -> RateTimeline:
+    """`currency`'s rates in force from `first` to `last` (the one in force on `first` may be older)."""
+    if currency == BASE_CURRENCY:
+        return RateTimeline([], [], fixed=Decimal(1))
+    older = await db.scalar(select(func.max(FxRate.day)).where(FxRate.quote == currency, FxRate.day <= first))
+    rows = await db.execute(
+        select(FxRate.day, FxRate.rate)
+        .where(FxRate.quote == currency, FxRate.day >= (older or first), FxRate.day <= last)
+        .order_by(FxRate.day)
+    )
+    days = []
+    rates = []
+    for day, rate in rows.all():
+        days.append(day)
+        rates.append(rate)
+    return RateTimeline(days, rates)

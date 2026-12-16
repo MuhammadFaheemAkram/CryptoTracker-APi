@@ -16,7 +16,8 @@ THE WORKER (Phase 3): scheduled background jobs, with arq.
 
     Phase 6A:
     hourly at :17 (and at start)  refresh_fx_job          the ECB's rates for the days we don't have
-                                                          (the first run: everything since 2010)
+                                                          (the first run: everything since 2010),
+                                                          then final rates for provisional transactions (6B)
 
 WHY A THIRD PROCESS
 The API answers requests; the ingester leads the market. A slow CoinGecko
@@ -51,6 +52,7 @@ from app.services.candle_partitions import maintain_partitions
 from app.services.candle_sync import bump_generations, refresh_sparklines, rollup_recent, sync_candles
 from app.services.catalogue_refresh import refresh_catalogue
 from app.services.fx import refresh_rates
+from app.services.portfolio_service import refix_provisional_rates
 from app.services.sources_refresh import refresh_sources
 
 logger = logging.getLogger("app.worker")
@@ -159,7 +161,10 @@ async def refresh_fx_job(ctx: dict) -> str:
         except FxSourceError as error:
             logger.warning("FX refresh failed: %s (the last rates stay in use).", error)
             return f"failed: {error}"
-    return f"{added} rates added"
+        # Phase 6B: transactions entered before their day's rate was published
+        # get it now (app/models/portfolio.py, "provisional, then final").
+        refixed = await refix_provisional_rates(db, clock.utc_now())
+    return f"{added} rates added, {refixed} transactions given their final rate"
 
 
 def every_n_minutes(n: int, offset: int = 0) -> set[int]:

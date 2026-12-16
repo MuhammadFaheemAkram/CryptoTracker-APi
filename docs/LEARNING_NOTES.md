@@ -233,3 +233,37 @@ The worker asks Frankfurter for the days after the newest rate it has: the first
 
 ### "Latest row per group": measure the textbook answer
 `DISTINCT ON (quote) … ORDER BY quote, day DESC` reads well, but the index is (quote, day) ascending, and "quote ascending, day descending" is neither that order nor its reverse. PostgreSQL sorted all 12,648 rows on every request. A `LATERAL` subquery with `ORDER BY day DESC LIMIT 1` per currency walks the index backwards and stops at the first row: 9.7 ms → 0.06 ms. A test runs EXPLAIN with sequential scans off and fails on any Sort.
+
+---
+
+## Phase 6B: The Portfolio as a Ledger
+
+### Store what happened, compute the rest
+The apps store holdings ("0.5 BTC at 40,000"), a running total. A total can't record a sale, so there's no realized profit, and an edit rewrites history without a trace. A ledger stores events (BUY, SELL, TRANSFER_IN) and derives positions, cost basis and profit from them, so they can never disagree with the history. Android analogy: in MVI the events are the truth and the UI state is a reduction of them; `replay()` in `app/domain/ledger.py` is that reducer.
+
+### FIFO in one paragraph
+Every coin that comes in opens a lot ("0.5 BTC that cost 20,010, fee included"). A sale takes coins from the oldest lots first. Realized profit = what the sale brought in − what the sold coins cost. Cost basis = what the coins still held cost. A partly sold lot keeps its cost in proportion; a lot sold completely gives up exactly its remaining cost, so no dust is left after a full exit.
+
+### The balance rule is about every moment, not the end
+"Buy 1, sell 1" balances in total, but not if the sale is dated before the buy. So every write replays the coin's whole ledger after the change and fails at the first moment that goes negative. That's why an edit or a delete can be refused too: deleting last year's buy breaks the sale that relied on it. A new BUY can never break anything, so it skips the replay.
+
+### Idempotent creates with ids from the phone
+The phone makes the UUID when the person taps Save and keeps it with the unsent request. A retry sends the same id: the server finds it, compares the content, and answers `200` with the stored row. A different content under the same id is a client bug (`409 TRANSACTION_ID_TAKEN`), not a second purchase. Deleted rows keep their id (soft delete), so a late retry can't resurrect them.
+
+### A lock row that also carries the version
+Every write begins with `INSERT INTO portfolios … ON CONFLICT (user_id) DO UPDATE SET version = version + 1`. That one statement takes the person's row lock (a second write waits) and bumps the number the cached value history is checked against. A failed write rolls back, and its bump with it. Two phones selling the same Bitcoin at the same instant: the second waits, then sees the first sale and gets `409 INSUFFICIENT_BALANCE`. The test makes the race happen every time by pausing after each balance check; without the lock both checks pass.
+
+### Lock order prevents deadlocks
+The worker's FX pass updates transactions and bumps versions. If it updated transactions first and then took the portfolio rows, it would deadlock with a phone that holds its portfolio row and is editing one of those transactions. So it takes the `portfolios` rows first (in a fixed order), like every user write does, then updates.
+
+### Historical rate for costs, current rate for values
+A cost is a fact of its day: a European who paid 40,000 EUR has a cost of 40,000 EUR forever. So each transaction stores its day's rate, and a report in currency C converts each transaction with C's rate on that same day. Only the current value uses today's rate. (Accounting calls these the historical and current rates.)
+
+### Provisional, then final, again
+A euro purchase entered at 10:00 can only get yesterday's rate: the ECB publishes today's around 16:00. The transaction records which day's rate it has (`rate_date`), and the worker's hourly FX job swaps in the day's rate once it exists, as Phase 5's worker replaced provisional minutes with the exchange's. A Saturday purchase keeps Friday's rate for good, because that is the rate in force on a Saturday.
+
+### The value history: one running sum, not one sum per point
+"Coins held at moment T" for 366 moments × 32 coins could re-add the ledger 11,712 times. Instead, merge the transactions (+amount / −amount) with one zero "marker" row per (moment, coin) and take ONE running sum per coin over that timeline (a window function). At each marker, the running sum is the holding. Prices come from one backward index probe per marker, bounded by a lookback so the partitioned minute table is pruned to a day or two.
+
+### Keyset pagination
+`OFFSET 50` re-reads 50 rows and shifts when a transaction is added while you scroll. The next page starts after the last row's `(executed_at, id)` instead: a row comparison served by the index, stable under inserts. The cursor is opaque: the phone passes it back and never builds one.

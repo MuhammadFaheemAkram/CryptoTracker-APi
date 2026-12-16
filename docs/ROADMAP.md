@@ -56,14 +56,22 @@
 
   302 tests (+ 3 opt-in live), mutation check 32/32. Measured: chart built from PostgreSQL p50 2–11 ms, from Redis 0.2–0.4 ms (a million candles); the 1D query opens 2 of 18 partitions; the leader's candle write 4 ms every 5 s. Live: the first run in 79 s (458 calls, Bitcoin's days back to 2015); our provisional minutes' close identical to the exchange's in 100 % of minutes. The live checks found and fixed: overlapping syncs, a 6× too slow first run, zero-volume minutes counted as gaps, a frozen price making February candles, a two-week-old ALL chart. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
   - **Changed in Phase 5:** ranges are `LIVE / 1D / 7D / 1M / 1Y / ALL` with up to 366 points (1Y needs 365 days). Candles carry no `trades` count (Coinbase's REST candles don't have it). The 24 h change is ours, not the exchange's (Coinbase's covers 23–24 hours).
-- **Phase 6A built** (2026-12-16), waiting for review (Phase 6 split as planned: 6A first, because the ledger needs each day's FX rate):
+- **Phase 6A committed** (`2db6af1`, 2026-12-16) (Phase 6 split as planned: 6A first, because the ledger needs each day's FX rate):
   - the watchlist: `PUT` / `DELETE /me/watchlist/{coinId}` (idempotent), `POST …/{coinId}/move {afterCoinId}`, `POST …/import`; fractional keys (from RoamReady), new stars at the end (or `TOP`), one writer per person (row lock), every answer the whole list without keys;
   - settings: currency and appearance per account, no row until the first change, PATCH writes only the fields sent; the tick interval stays on the device;
   - FX: the ECB's reference rates via Frankfurter, fetched hourly by the worker (first run: everything since 2010 in one call), "the rate on or before a day", `GET /v1/fx[?date]` (public, ETag), `stale`.
 
   366 tests (+ 3 opt-in live), mutation check 29/29. Live: 12,648 rates in 1.9 s; watchlist and settings endpoints 1.9–3.1 ms; 40 concurrent drags from two phones all consistent; our EUR price 0.24 % from Coinbase's BTC-EUR (the old "€ on the dollar price": 7 %). The live check found `DISTINCT ON` sorting the whole rates table (GET /fx 12.6 ms → 2.0 ms with per-currency index probes). See [PHASE_6A_SUMMARY.md](PHASE_6A_SUMMARY.md).
   - **Changed in Phase 6A:** the watchlist API sends no positions (the array's order is the order); moves name the coin it follows, not an index. A new star's place is settled (end, or `TOP`). Appearance syncs, as planned (RoamReady kept it per device; the apps may keep a local override).
-- **Phase 6B next:** the portfolio ledger (BUY / SELL / TRANSFER_IN, phone-made UUIDs), FIFO positions and realized / unrealized P/L, `INSUFFICIENT_BALANCE` with a race test, each transaction's USD rate from `fx_rates`, `GET /me/portfolio?currency=`, value history.
+- **Phase 6B built** (2026-12-16), waiting for review:
+  - the ledger: BUY / SELL / TRANSFER_IN with fee, currency and time; ids made on the phone (a retry answers 200, a used id 409); soft delete; keyset pages; the one-time import of the phone's holdings (each a BUY, default USD);
+  - FIFO positions (`app/domain/ledger.py`, pure, Hypothesis): cost basis, realized / unrealized P/L, average cost; `409 INSUFFICIENT_BALANCE` at ANY moment (sales, edits, deletes), with a race test that fails without the per-person lock (`portfolios`: lock + cache version in one upsert);
+  - currencies: each transaction keeps its day's rate (`usd_rate`, `rate_date`); costs at their own day's rate, values at today's; provisional rates made final by the worker's FX job;
+  - `GET /me/portfolio?currency=` (default: settings) and `/history?range=1D|7D|1M|1Y|ALL` (one window-function query, cached with the ledger version + candle generations).
+
+  422 tests (+ 3 opt-in live), mutation check 35/35 (six tests added for what it found). At the 10,000-transaction limit: report 49–56 ms, history 46–74 ms built / 4 ms cached, 172 serialized writes/s for one person. Live: two phones selling the same coin `[201, 409]`; the EUR value equal to public quotes × `/fx`. Found: a rate probe per transaction (72 ms → 6.7 ms by reading the rates once); Hypothesis caught the 28-digit trap in the test's own sums; a rollback expiring the user object. See [PHASE_6B_SUMMARY.md](PHASE_6B_SUMMARY.md).
+  - **Changed in Phase 6B:** `TRANSFER_IN` has a price (what the coins were worth; 0 for an airdrop) and its fee counts as cost; the type and coin of a transaction can't be edited (delete and create); `deleted_at` is a soft delete with the id kept spent; percentages are JSON numbers, money text; history ranges are the charts' minus LIVE, default 1M.
+- **Phase 7 next:** price alerts and push notifications.
 
 ---
 

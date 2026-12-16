@@ -32,6 +32,8 @@ from app.repositories import UserRepository
 from app.core.redis_client import get_redis_bytes
 from app.services import AuthService, MarketService, MeService
 from app.services.chart_service import ChartService
+from app.services.portfolio_history import PortfolioHistoryService
+from app.services.portfolio_service import PortfolioService
 from app.services.settings_service import SettingsService
 from app.services.watchlist_service import WatchlistService
 from app.services.auth_service import refuse_disabled
@@ -112,3 +114,18 @@ async def get_settings_service(db: DbSession, user: CurrentUser) -> SettingsServ
 
 WatchlistServiceDep = Annotated[WatchlistService, Depends(get_watchlist_service)]
 SettingsServiceDep = Annotated[SettingsService, Depends(get_settings_service)]
+
+
+# ------------------------------------------------------------------ the portfolio (Phase 6B)
+
+
+async def get_portfolio_service(db: DbSession, user: CurrentUser) -> PortfolioService:
+    return PortfolioService(db, user)
+
+
+async def get_portfolio_history_service(db: DbSession, user: CurrentUser) -> PortfolioHistoryService:
+    return PortfolioHistoryService(db, get_redis_bytes(), user)
+
+
+PortfolioServiceDep = Annotated[PortfolioService, Depends(get_portfolio_service)]
+PortfolioHistoryServiceDep = Annotated[PortfolioHistoryService, Depends(get_portfolio_history_service)]

@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.6.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.6.1"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -240,6 +240,17 @@ class Settings(BaseSettings):
     # normal on Monday morning (3 days), a 4-day Easter weekend is too; more
     # means the worker can't reach the source.
     fx_stale_days: int = Field(default=5, ge=1, le=30)
+
+    # --- Phase 6B: the portfolio ledger ----------------------------------------
+    # The most transactions one person can keep (deleted ones don't count).
+    # A heavy trader enters a few hundred a year; the limit keeps one
+    # account's replay (all its rows, every GET /me/portfolio) bounded.
+    portfolio_max_transactions: int = Field(default=10_000, ge=1, le=1_000_000)
+    # How far ahead of our clock a transaction's time may be: phone clocks drift.
+    portfolio_clock_skew_seconds: int = Field(default=300, ge=0, le=3600)
+    # How many days back the worker looks for transactions whose FX rate was
+    # provisional (entered before the ECB published that day's rate).
+    portfolio_refix_days: int = Field(default=14, ge=1, le=60)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

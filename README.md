@@ -12,7 +12,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 3 committed (`088199b`): real prices (Coinbase's WebSocket, CoinGecko polled as the fallback), the worker (catalogue every 5 min, sources every 30 min), the bad-tick filter, `stale` on every quote.
 - Phase 4 committed (`38867b8`): the live stream to the apps, `GET /v1/ws` (subscribe to the coins on screen at 1 s / 2 s / 5 s), one hub per API process, conflation and slow-consumer eviction, a drain that spreads reconnects; measured with 2,000 and 5,000 phones.
 - Phase 5 committed (`ba2d520`): candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
-- **Phase 6A built, waiting for review:** your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`). Phase 6B (the portfolio ledger) is next.
+- Phase 6A committed (`2db6af1`): your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`).
+- **Phase 6B built, waiting for review:** the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -110,6 +111,16 @@ The worker also loads the ECB's exchange rates (Phase 6A): the first run fetches
 curl -s "http://127.0.0.1:8016/v1/fx"
 ```
 
+Your portfolio (Phase 6B; `$TOKEN` from `/v1/auth/login`): record a purchase with an id made on your side, then see the position in euros:
+
+```bash
+curl -s -X POST http://127.0.0.1:8016/v1/me/portfolio/transactions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "{\"id\": \"$(uuidgen)\", \"coinId\": \"bitcoin\", \"type\": \"BUY\", \"amount\": \"0.1\", \"price\": \"40000\", \"currency\": \"USD\", \"executedAt\": \"2026-11-01T10:00:00Z\"}"
+```
+
+```bash
+curl -s "http://127.0.0.1:8016/v1/me/portfolio?currency=EUR" -H "Authorization: Bearer $TOKEN"
+```
+
 A chart (Phase 5): the last hour of minutes, then a year of days:
 
 ```bash
@@ -174,7 +185,7 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–6A)
+## API (Phases 1–6B)
 
 | Call | Login | What |
 | --- | --- | --- |
@@ -193,6 +204,12 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 | `PUT /v1/me/watchlist/{id}` · `DELETE …/{id}` | yes | star (201 new / 200 already; `{"position": "TOP"}` optional) · unstar (200 always); `WATCHLIST_FULL` at 200 |
 | `POST /v1/me/watchlist/{id}/move` | yes | `{"afterCoinId": "ethereum" \| null}`; `NOT_IN_WATCHLIST` |
 | `POST /v1/me/watchlist/import` | yes | the phone's local stars at first sign-in; idempotent; `imported`, `alreadyThere`, `skipped` |
+| `POST /v1/me/portfolio/transactions` | yes | a BUY / SELL / TRANSFER_IN with the phone's UUID (Phase 6B): 201 · 200 a retry · `INSUFFICIENT_BALANCE`, `TRANSACTION_ID_TAKEN` (409) |
+| `GET /v1/me/portfolio/transactions[/{id}]` | yes | the ledger, newest first, `?coinId=&limit=&cursor=` (keyset pages) |
+| `PATCH` · `DELETE /v1/me/portfolio/transactions/{id}` | yes | only what changed · soft delete (204, idempotent); both re-check the balance |
+| `POST /v1/me/portfolio/import` | yes | the phone's holdings at first sign-in, each a BUY; idempotent |
+| `GET /v1/me/portfolio?currency=` | yes | positions: FIFO cost basis, realized / unrealized P/L, allocation, 24 h change |
+| `GET /v1/me/portfolio/history?range=&currency=` | yes | the value over time (`1D`…`ALL`), cached until the next bucket |
 | `GET /v1/me/settings` · `PATCH …` | yes | `{currency: USD/EUR/GBP/JPY, appearance: SYSTEM/LIGHT/DARK}`; send only what changed |
 | `GET /health` · `GET /ready` | no | liveness / readiness (503 only when PostgreSQL is down); `redis` and `market` (`live` / `stale` / `unknown`) shown |
 
@@ -208,7 +225,7 @@ app/
   data/
     coins_seed.json            the starting market: the apps' 32 coins (iOS's file + Android's SHIB week)
   api/
-    router.py                  /v1: auth, me, market, fx, watchlist, settings
+    router.py                  /v1: auth, me, market, fx, watchlist, settings, portfolio
     deps.py                    get_current_user (JWT), the services
     openapi_errors.py          every error a route can return, documented in /openapi.json
     routes/
@@ -217,6 +234,7 @@ app/
       auth.py, me.py           ported from FlagKit
       watchlist.py, settings.py   /v1/me/watchlist, /v1/me/settings (Phase 6A)
       fx.py                    GET /v1/fx: the ECB's rates on a day, public and cacheable (Phase 6A)
+      portfolio.py             /v1/me/portfolio: the ledger, the import, positions, history (Phase 6B)
   core/
     middleware.py              request id + log line; which paths are private
     http_cache.py              content ETags, If-None-Match, 304
@@ -228,6 +246,8 @@ app/
                                upstream amounts (Phase 3)
     fractional_index.py        sort keys with room between any two: the watchlist's order (Phase 6A,
                                ported from RoamReady)
+    ledger.py                  Phase 6B, pure: FIFO lots, realized / unrealized P/L, the balance at
+                               every moment
   integrations/                the outside world (Phase 3)
     http.py                    one way to build an HTTP client: User-Agent, timeout, certifi
     rate_limit.py              a token bucket in Redis shared by every process (+ "blocked until" on 429)
@@ -271,11 +291,13 @@ app/
                                received_at) + coin_sources (Phase 3) + the term sequence
     candle.py                  candles_1m (partitioned by day), candles_1h, candles_1d, candle_sync (Phase 5)
     account_data.py            watchlist_items, user_settings, fx_rates (Phase 6A)
+    portfolio.py               portfolio_transactions (the ledger) + portfolios (lock + version) (Phase 6B)
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
     market.py                  CoinResponse, QuoteResponse, MarketCoinsResponse, MarketQuotesResponse
     account.py                 the watchlist, settings and FX shapes (Phase 6A)
+    portfolio.py               transactions, the import, positions, history (Phase 6B)
     auth.py, errors.py, health.py
   services/
     market_view.py             the API's market: catalogue every 10 s, prices from Redis, built once per batch
@@ -290,6 +312,9 @@ app/
     watchlist_service.py       star, unstar, move, import; one writer per person; rebalancing (Phase 6A)
     settings_service.py        defaults without a row; upsert only the fields sent (Phase 6A)
     fx.py                      refresh from the newest day; the rate on or before a day (Phase 6A)
+    portfolio_service.py       the ledger's writes (one writer per person), the report in a currency,
+                               provisional rates made final (Phase 6B)
+    portfolio_history.py       the value over time: one SQL statement, cached with two versions (Phase 6B)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
@@ -300,6 +325,7 @@ scripts/
   measure_stream.py            Phase 4: thousands of phones: age at the phone, memory, CPU, storms
   measure_candles.py           Phase 5: a million candles: chart build vs cached, pruning, writes, roll-ups
   measure_account_data.py      Phase 6A: the watchlist, settings and FX over real HTTP (a running API)
+  measure_portfolio.py         Phase 6B: 10,000 transactions: the report, writes, the lock, history
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -314,6 +340,8 @@ tests/
   test_charts.py               every range, the cache and its generations, single flight, Redis down
   test_fractional_index.py     the sort keys (from RoamReady), Hypothesis, the database's collation
   test_watchlist.py, test_settings.py, test_fx.py   Phase 6A: idempotency, order, import, locks, rates
+  test_ledger.py               Phase 6B, pure: FIFO, fees, oversells at any moment, Hypothesis properties
+  test_portfolio.py            Phase 6B: retries, the race, currencies, provisional rates, import, history
   test_stream_protocol.py, test_stream_hub.py
   test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
                                a slow consumer, the drain, the 7 stream contract fixtures
@@ -442,6 +470,16 @@ Measured (dev server, a client on the same Mac, warm):
 - **Real currency conversion** from the ECB's daily reference rates (Frankfurter, free, no key), fetched hourly by the worker; "the rate on or before a day" for weekends; `stale` when the source can't be reached. Measured live: 0.24 % from Coinbase's own BTC-EUR price, where the old "€ sign on the dollar price" was 7 % off.
 - **"Latest per currency" as one index probe each** (`LATERAL … LIMIT 1`), not `DISTINCT ON` (which sorted the whole table: 12.6 ms → 2.0 ms).
 
+**Phase 6B: the portfolio ledger**
+- **A ledger, not holdings:** transactions are the truth; positions, cost basis and profit are computed from them (`app/domain/ledger.py`, FIFO), so they can't disagree with the history.
+- **Ids made on the phone:** a retried create with the same id and content answers 200 with the stored row; a used id (even deleted: soft delete) can't be reused.
+- **Never below zero, at any moment:** every sale, edit and delete of an inflow replays the coin's ledger; a back-dated sale or a deleted buy that a later sale needed is a 409.
+- **One writer per person**, via one upsert on the `portfolios` row that both locks and bumps the cache version. The race test (two phones selling the same coin) fails without it.
+- **Each transaction keeps its day's rate:** costs convert at their own day's rate, values at today's. A euro buy entered before the ECB's daily publication gets the previous day's rate and is made final by the worker within the hour (portfolio rows locked first, so it can't deadlock).
+- **The value history in one SQL statement:** a running sum per coin over transactions merged with the chart's moments, a bounded price probe (the minute partitions are pruned: 4 of 18 opened), cached until the next bucket and stamped with the ledger's version and the candles' generations.
+- **Rates for 10,000 transactions are read once**, not probed per row (72 ms → 6.7 ms of SQL): the opposite choice to 6A's, for the same reason.
+- **Money is text, percentages are numbers,** across the whole API.
+
 ---
 
 ## Exercises
@@ -519,3 +557,14 @@ Measured (dev server, a client on the same Mac, warm):
 56. `PATCH /v1/me/settings` with `{"currency": "EUR"}` from one client and `{"appearance": "DARK"}` from another at the same time. Why do both survive? Which SQL makes that true?
 57. `GET /v1/fx?date=2025-12-25`. Which day's rates come back, and why?
 58. Run both queries of the Phase 6A summary's first finding with `EXPLAIN ANALYZE`. Why does one sort 12,648 rows and the other read 3?
+
+**Phase 6B**
+
+59. Work FIFO by hand: buy 1 BTC at 30,000 (fee 10), buy 1 at 40,000, sell 1.5 at 50,000 (fee 5). Check your realized profit and cost basis against `GET /v1/me/portfolio`.
+60. Buy 1 BTC, sell 1 BTC a day later, then try to delete the buy. What comes back, and which function decided?
+61. Send the same `POST /me/portfolio/transactions` body twice, then once more with a different amount. Which status codes, and why is the third not a second purchase?
+62. In `test_two_phones_selling_at_once_cannot_both_win`, comment out `await self._lock()` in `create`. What does the ledger end at? Why does the test need the 0.2 s pause to fail reliably?
+63. Record a euro purchase dated last Saturday. Which day's rate does it get (`rateDate`)? Will the worker ever change it? Why not?
+64. Read `HISTORY_SQL`. For 3 coins and 168 moments, how many marker rows does `events` add, and what does the running sum equal at each one?
+65. Remove the `c.bucket_start > held.at - CAST(:lookback AS interval)` line and run `scripts/measure_portfolio.py`. How many minute partitions does the 1D query open now?
+66. The Phase 6B summary's first finding went the opposite way from Phase 6A's. State the rule that explains both.

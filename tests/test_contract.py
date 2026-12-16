@@ -14,6 +14,10 @@ into their own tests in 7A and decode:
                                with what was imported and what was skipped
     me_settings_v1.json        GET /v1/me/settings after a change (Phase 6A)
     fx_v1.json                 GET /v1/fx (Phase 6A): Friday's rates on a Sunday
+    portfolio_transaction_v1.json   POST /v1/me/portfolio/transactions (Phase 6B): a euro sale
+    portfolio_v1.json          GET /v1/me/portfolio?currency=EUR (Phase 6B): an open position
+                               with a sale behind it, a closed one, an airdrop
+    portfolio_history_v1.json  GET /v1/me/portfolio/history?range=7D (Phase 6B), the last day
     error_not_found_v1.json    the one error shape (requestId fixed for the file)
     market_coins_future.json   hand-written: a LATER server, with fields the
                                apps don't know yet and every nullable field
@@ -29,13 +33,15 @@ diff shows the apps' developers exactly what moved):
 
 import json
 import os
-from datetime import date, timedelta
+import uuid
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from app.market.snapshot import write_batch
 from app.market.state import LiveQuote
-from app.models import FxRate, MinuteCandle
+from app.market.candles import HOUR, floor_to
+from app.models import FxRate, HourCandle, MinuteCandle
 from app.schemas import MarketChartResponse, MarketCoinsResponse, MarketQuotesResponse
 from tests.conftest import API, FROZEN_NOW, TestSessionLocal
 
@@ -121,6 +127,62 @@ async def test_fx_rates_are_exactly_the_v1_fixture(client):
         await session.commit()
     response = await client.get(f"{API}/fx")
     check_against_fixture("fx_v1.json", response.json())
+
+
+async def add_contract_ledger(user_client) -> dict:
+    """Euro rates, a dollar buy, a euro sale, a closed solana trade, and an airdrop (no cost basis)."""
+    async with TestSessionLocal() as session:
+        session.add_all([
+            FxRate(quote="EUR", day=date(2026, 11, 30), rate=Decimal("0.9")),
+            FxRate(quote="EUR", day=date(2026, 12, 11), rate=Decimal("0.92421")),
+        ])
+        await session.commit()
+    ledger = [
+        ("00000000-0000-4000-8000-000000000001", "bitcoin", "BUY", "0.75", "40000", "12.5", "USD", "2026-12-01T09:30:00Z"),
+        ("00000000-0000-4000-8000-000000000002", "solana", "BUY", "10", "100", "0", "USD", "2026-12-02T10:00:00Z"),
+        ("00000000-0000-4000-8000-000000000003", "solana", "SELL", "10", "120", "1", "USD", "2026-12-03T10:00:00Z"),
+        ("00000000-0000-4000-8000-000000000004", "dogecoin", "TRANSFER_IN", "1000", "0", "0", "USD", "2026-12-04T10:00:00Z"),
+    ]
+    for transaction_id, coin, kind, amount, price, fee, currency, at in ledger:
+        response = await user_client.post(f"{API}/me/portfolio/transactions", json={
+            "id": transaction_id, "coinId": coin, "type": kind, "amount": amount, "price": price, "fee": fee,
+            "currency": currency, "executedAt": at,
+        })
+        assert response.status_code == 201, response.text
+    sale = await user_client.post(f"{API}/me/portfolio/transactions", json={
+        "id": "00000000-0000-4000-8000-000000000005", "coinId": "bitcoin", "type": "SELL", "amount": "0.25",
+        "price": "45000", "fee": "5", "currency": "EUR", "executedAt": "2026-12-11T15:45:00+01:00",
+        "note": "Took some profit",
+    })
+    assert sale.status_code == 201, sale.text
+    return sale.json()
+
+
+async def test_a_transaction_is_exactly_the_v1_fixture(user_client, market):
+    check_against_fixture("portfolio_transaction_v1.json", await add_contract_ledger(user_client))
+
+
+async def test_the_portfolio_is_exactly_the_v1_fixture(user_client, market):
+    await add_contract_ledger(user_client)
+    response = await user_client.get(f"{API}/me/portfolio", params={"currency": "EUR"})
+    check_against_fixture("portfolio_v1.json", response.json())
+
+
+async def test_the_portfolio_history_is_exactly_the_v1_fixture(user_client, market):
+    async with TestSessionLocal() as session:
+        this_hour = floor_to(FROZEN_NOW, HOUR)
+        for index in range(1, 8 * 24 + 1):
+            close = Decimal(44000 + index * 10)
+            session.add(HourCandle(coin_id="bitcoin", bucket_start=this_hour - index * HOUR, open=close, high=close,
+                                   low=close, close=close, volume=None))
+        await session.commit()
+    response = await user_client.post(f"{API}/me/portfolio/transactions", json={
+        "id": str(uuid.UUID(int=6)), "coinId": "bitcoin", "type": "BUY", "amount": "0.5", "price": "44000",
+        "currency": "USD", "executedAt": datetime(2026, 12, 12, 10, 30, tzinfo=UTC).isoformat(),
+    })
+    assert response.status_code == 201
+    response = await user_client.get(f"{API}/me/portfolio/history", params={"range": "7D", "currency": "USD"})
+    check_against_fixture("portfolio_history_v1.json", response.json())
 
 
 async def test_the_error_shape_is_the_v1_fixture(client, market):

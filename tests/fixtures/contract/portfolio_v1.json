@@ -1,0 +1,62 @@
+{
+  "currency": "EUR",
+  "rate": "0.92421",
+  "rateDate": "2026-12-11",
+  "value": "31209.1391745",
+  "costBasis": "18007.5",
+  "unrealizedPnl": "13201.6391745",
+  "unrealizedPnlPct": 73.31,
+  "realizedPnl": "2420.35",
+  "totalPnl": "15621.9891745",
+  "change24h": "737.390494410739415383",
+  "change24hPct": 2.42,
+  "complete": true,
+  "positions": [
+    {
+      "coinId": "bitcoin",
+      "amount": "0.5",
+      "averageCost": "36015",
+      "costBasis": "18007.5",
+      "realizedPnl": "2241.25",
+      "price": "62144.342505",
+      "priceStale": false,
+      "value": "31072.1712525",
+      "unrealizedPnl": "13064.6712525",
+      "unrealizedPnlPct": 72.55,
+      "allocationPct": 99.56,
+      "change24hPct": 2.41,
+      "transactions": 2
+    },
+    {
+      "coinId": "dogecoin",
+      "amount": "1000",
+      "averageCost": "0",
+      "costBasis": "0",
+      "realizedPnl": "0",
+      "price": "0.136967922",
+      "priceStale": false,
+      "value": "136.967922",
+      "unrealizedPnl": "136.967922",
+      "unrealizedPnlPct": null,
+      "allocationPct": 0.44,
+      "change24hPct": 4.72,
+      "transactions": 1
+    },
+    {
+      "coinId": "solana",
+      "amount": "0",
+      "averageCost": null,
+      "costBasis": "0",
+      "realizedPnl": "179.1",
+      "price": "137.6333532",
+      "priceStale": false,
+      "value": "0",
+      "unrealizedPnl": "0",
+      "unrealizedPnlPct": null,
+      "allocationPct": null,
+      "change24hPct": 6.08,
+      "transactions": 2
+    }
+  ],
+  "asOf": "2026-12-13T12:00:30.000Z"
+}

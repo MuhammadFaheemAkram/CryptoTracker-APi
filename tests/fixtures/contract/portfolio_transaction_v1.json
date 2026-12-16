@@ -1,0 +1,15 @@
+{
+  "id": "00000000-0000-4000-8000-000000000005",
+  "coinId": "bitcoin",
+  "type": "SELL",
+  "amount": "0.25",
+  "price": "45000",
+  "fee": "5",
+  "currency": "EUR",
+  "usdRate": "0.92421",
+  "rateDate": "2026-12-11",
+  "executedAt": "2026-12-11T14:45:00.000Z",
+  "note": "Took some profit",
+  "createdAt": "2026-12-13T12:00:30.000Z",
+  "updatedAt": "2026-12-13T12:00:30.000Z"
+}

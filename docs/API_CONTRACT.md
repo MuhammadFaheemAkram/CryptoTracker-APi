@@ -35,7 +35,7 @@ Every error has one shape ([`error_not_found_v1.json`](../tests/fixtures/contrac
 - `requestId` is also in the `X-Request-ID` header. Show or log it: it finds the request in the server logs.
 - `429 RATE_LIMITED` and `503 SERVER_BUSY` carry `Retry-After` (seconds).
 
-Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`. Phase 6A: `WATCHLIST_FULL`, `NOT_IN_WATCHLIST` (both 422).
+Codes in Phase 1: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `CONFLICT`, `EMAIL_TAKEN`, `RATE_LIMITED`, `SERVER_BUSY`, `INTERNAL_ERROR`. Phase 6A: `WATCHLIST_FULL`, `NOT_IN_WATCHLIST` (both 422). Phase 6B: `INSUFFICIENT_BALANCE`, `TRANSACTION_ID_TAKEN` (409); `FX_RATE_UNAVAILABLE`, `PORTFOLIO_FULL` (422).
 
 ---
 
@@ -222,6 +222,56 @@ Your starred coins, **in your order**. Every call answers with the whole list ([
 - An explicit `null`, another value, or an unknown field: `422`.
 - **The tick interval is not here:** it describes the device (a phone on mobile data wants Paused, the tablet on Wi-Fi 1 s), so it stays in DataStore / UserDefaults. The apps may also keep a local appearance override.
 
+### The portfolio (Phase 6B, login required)
+
+The portfolio is a **ledger**: every buy, sale and transfer. Positions, cost basis and profit are computed by the server from it (FIFO), so they never disagree with the history.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/me/portfolio/transactions` | see below | `201` the transaction ([`portfolio_transaction_v1.json`](../tests/fixtures/contract/portfolio_transaction_v1.json)) · `200` the same id and content again (a retry) · `404` unknown coin · `409 TRANSACTION_ID_TAKEN` · `409 INSUFFICIENT_BALANCE` · `422 FX_RATE_UNAVAILABLE`, `PORTFOLIO_FULL` (10,000) |
+| `GET /v1/me/portfolio/transactions?coinId=&limit=&cursor=` | | `{items, nextCursor}`, newest first; `limit` ≤ 200 (default 50); pass `nextCursor` back as `cursor` (`null` = last page) |
+| `GET /v1/me/portfolio/transactions/{id}` | | the transaction · `404` |
+| `PATCH /v1/me/portfolio/transactions/{id}` | only what changed: `amount`, `price`, `fee`, `currency`, `executedAt`, `note` (`null` clears the note) | the transaction · `404` · `409 INSUFFICIENT_BALANCE` |
+| `DELETE /v1/me/portfolio/transactions/{id}` | | `204`, also when already deleted · `404` · `409 INSUFFICIENT_BALANCE` |
+| `POST /v1/me/portfolio/import` | `{"items": [{id, coinId, amount, buyPrice, currency?, addedAt?}]}` (≤ 1,000) | `{imported, alreadyThere, skipped: [{id, reason}]}` |
+| `GET /v1/me/portfolio?currency=` | | positions and totals ([`portfolio_v1.json`](../tests/fixtures/contract/portfolio_v1.json)); default: the settings' currency |
+| `GET /v1/me/portfolio/history?range=1D\|7D\|1M\|1Y\|ALL&currency=` | | `{points: [{time, value}], missingPrices, nextUpdateAt, …}` ([`portfolio_history_v1.json`](../tests/fixtures/contract/portfolio_history_v1.json)); default range `1M` |
+
+A transaction:
+
+```json
+{"id": "00000000-0000-4000-8000-000000000005", "coinId": "bitcoin", "type": "SELL", "amount": "0.25", "price": "45000",
+ "fee": "5", "currency": "EUR", "executedAt": "2026-12-11T15:45:00+01:00", "note": "Took some profit"}
+```
+
+- **`id` is made on the phone** (a UUID, when the person taps Save) and kept with the unsent request. A retry after a timeout sends the same id and gets `200` with the stored transaction: never a duplicate. A new transaction needs a new id; a used one (even deleted) is `409 TRANSACTION_ID_TAKEN`.
+- **`type`:** `BUY`, `SELL`, `TRANSFER_IN` (coins received: an airdrop, a gift, from another wallet; `price` is what they were worth, `0` for an airdrop). The type and the coin can't be edited: delete and create.
+- **Money is text**, ≤ 20 digits before the point and 18 after; `amount` > 0; `price` and `fee` ≥ 0, in `currency`.
+- **`executedAt` needs a zone** (`Z` or `+01:00`); not in the future (5 minutes of phone-clock slack), not before 2010-07-01.
+- **`INSUFFICIENT_BALANCE`:** the coin's balance would go below zero at **some moment**: a sale of more than you held then, but also a sale back-dated before its buy, or editing / deleting a buy that a later sale needed. `detail` says when and by how much; show it.
+- **`usdRate` / `rateDate`** (answer only): the ECB rate of the transaction's currency on its day ("1 USD = 0.92421 EUR"). Entered before that day's rate was published (~16:00 Frankfurt), it holds the previous day's, and the server replaces it within the hour once the day's rate is out.
+
+The portfolio:
+
+- **Costs use each transaction's own day's rate, values use today's.** A euro purchase shown in euros costs exactly what was typed; shown in dollars, what it cost in dollars that day.
+- Per position: `amount` (`"0"` once everything is sold), `averageCost` (`null` then), `costBasis` (FIFO, fees included), `realizedPnl`, `price` / `value` / `unrealizedPnl` (`null` without a price), `unrealizedPnlPct` (`null` when the cost basis is 0), `allocationPct`, `change24hPct`, `priceStale`, `transactions`.
+- Totals: `value`, `costBasis`, `unrealizedPnl` (+ `Pct`), `realizedPnl`, `totalPnl`, `change24h` (+ `Pct`), and `complete: false` when an open position has no price (the totals leave it out).
+- Open positions come first, by value; closed ones last.
+- **Money is text, percentages are numbers** (2 decimals, like the market's `change24hPct`).
+- `GET /me/portfolio` is computed per request from the live prices: refresh it on the stream's quotes at the phone's pace, or recompute the values on the phone from `amount × price × rate` between fetches.
+
+The history:
+
+- `points[].time` is the moment the value was measured: the **end** of each closed bucket (the coin charts' buckets: `1D` 5 min, `7D` 1 h, `1M` 4 h, `1Y` 1 day, `ALL` 1–30 days). Points start after the first transaction. Append the live value from `GET /me/portfolio` as the last point.
+- `missingPrices`: coins held that had no price at some moment; they add nothing there.
+- Cached on the server until `nextUpdateAt`, and rebuilt at once after any change to the ledger.
+
+### The import at first sign-in
+
+- Upload the local holdings once; each becomes a `BUY` at `buyPrice` on `addedAt` (or now) with the holding's own id. **`currency`: send `"USD"`** (the default) for holdings saved before the server: the apps showed dollar prices with the chosen currency's symbol, so the typed numbers are dollars.
+- iOS has a UUID per holding. Android's ids are numbers: make a UUID per holding once, store it with the holding, and send that (a retried import must send the same ids).
+- Safe to repeat: ids already in your ledger count as `alreadyThere` and are left alone (even if edited or deleted since). `skipped` reasons: `UNKNOWN_COIN`, `ID_TAKEN`, `PORTFOLIO_FULL`, `FX_RATE_UNAVAILABLE`, `TOO_OLD`.
+
 ---
 
 ## For the app phases (7A)
@@ -232,5 +282,6 @@ Your starred coins, **in your order**. Every call answers with the whole list ([
 - `stale` (Phase 3): decode it with a default of `false`, so older fixtures still decode, and show a stale price as old rather than live.
 - Charts (Phase 5): decode `market_chart_v1.json`, including its `null` volume. The Live chart starts from `range=LIVE` and then appends stream quotes; 1D / 7D / 1M / 1Y replace today's seed-based `7D` view.
 - The stream (Phase 4): decode its seven message types from the `stream_*_v1.json` fixtures; ignore unknown `type`s and fields. Snapshot replaces, quotes apply. Paused = `unsubscribe`.
+- The portfolio (Phase 6B): decode `portfolio_transaction_v1.json`, `portfolio_v1.json`, `portfolio_history_v1.json`. The holding editor becomes a transaction editor (Buy / Sell / Transfer in, fee, currency, date); Room / SwiftData keep the transactions as the offline copy, and unsent creates keep their ids. Money from the API is `BigDecimal` / `Decimal`; percentages are plain numbers.
 - Your data (Phase 6A): decode `me_watchlist_v1.json`, `me_settings_v1.json`, `fx_v1.json`. Android's watchlist becomes the server's order (newest first is available with `"position": "TOP"`); iOS's `sortIndex` is set from the array index after each answer.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

@@ -21,6 +21,8 @@ The codes (Phase 1; later phases add theirs here):
     NOT_FOUND (404)  METHOD_NOT_ALLOWED (405)  CONFLICT (409)  EMAIL_TAKEN (409)
     RATE_LIMITED (429, with Retry-After)  SERVER_BUSY (503)  INTERNAL_ERROR (500)
 Phase 6A: WATCHLIST_FULL (422), NOT_IN_WATCHLIST (422)
+Phase 6B: INSUFFICIENT_BALANCE (409), TRANSACTION_ID_TAKEN (409),
+          FX_RATE_UNAVAILABLE (422), PORTFOLIO_FULL (422)
 
 WHY SPECIFIC CODES? The phone shouldn't parse English text to know which
 field to mark red. `code` is the contract; `detail` is for people.
@@ -110,6 +112,34 @@ class NotInWatchlistError(BusinessRuleError):
     """A move relative to a coin that isn't in the watchlist ("put bitcoin after dogecoin", unstarred)."""
 
     code = "NOT_IN_WATCHLIST"
+
+
+class InsufficientBalanceError(ConflictError):
+    """
+    A sale of more coins than were held at that moment, or a change (an edit,
+    a delete, a back-dated sale) that would make an earlier moment negative.
+    409: the request is fine, it clashes with the ledger as it stands.
+    """
+
+    code = "INSUFFICIENT_BALANCE"
+
+
+class TransactionIdTakenError(ConflictError):
+    """A create with an id that already names a DIFFERENT transaction (or a deleted one)."""
+
+    code = "TRANSACTION_ID_TAKEN"
+
+
+class FxRateUnavailableError(BusinessRuleError):
+    """No exchange rate for that currency on that day yet (the worker hasn't loaded rates)."""
+
+    code = "FX_RATE_UNAVAILABLE"
+
+
+class PortfolioFullError(BusinessRuleError):
+    """One transaction more than settings.portfolio_max_transactions allows."""
+
+    code = "PORTFOLIO_FULL"
 
 
 class EmailTakenError(ConflictError):
