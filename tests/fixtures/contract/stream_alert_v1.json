@@ -1,0 +1,25 @@
+{
+  "type": "alert",
+  "notification": {
+    "id": "00000000-0000-4000-c000-000000000001",
+    "kind": "PRICE_ALERT",
+    "alertId": "00000000-0000-4000-a000-000000000001",
+    "coinId": "bitcoin",
+    "title": "Bitcoin above €65,000",
+    "body": "BTC is at €65,120.40 (+3.12% in 24 h).",
+    "data": {
+      "alertId": "00000000-0000-4000-a000-000000000001",
+      "alertKind": "PRICE_ABOVE",
+      "coinId": "bitcoin",
+      "currency": "EUR",
+      "target": "65000",
+      "targetPct": null,
+      "value": "65120.4",
+      "change24hPct": 3.12,
+      "priceUsd": "69890.12"
+    },
+    "quotedAt": "2026-12-13T12:00:30.000Z",
+    "createdAt": "2026-12-13T12:00:30.180Z",
+    "readAt": null
+  }
+}

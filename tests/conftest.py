@@ -52,6 +52,7 @@ if settings.test_database_url is None:
 TEST_REDIS_URL = "redis://localhost:6379/3"
 settings.redis_url = TEST_REDIS_URL
 settings.catalogue_cache_seconds = 0
+settings.push_provider = "log"  # never real FCM from a test, whatever .env says (Phase 7B)
 
 test_engine = create_db_engine(settings.test_database_url)
 TestSessionLocal = async_sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
@@ -190,15 +191,66 @@ async def create_user(email: str, name: str = "Test User") -> User:
         return user
 
 
-async def login(client: AsyncClient, email: str) -> dict:
-    """Log in through the API; returns the token response."""
-    response = await client.post(f"{API}/auth/login", data={"username": email, "password": TEST_PASSWORD})
+async def login(client: AsyncClient, email: str, installation_id: str | None = None) -> dict:
+    """Log in through the API; returns the token response. Phase 7B: optionally on an app installation."""
+    headers = None
+    if installation_id is not None:
+        headers = {"X-Installation-ID": installation_id}
+    response = await client.post(f"{API}/auth/login", data={"username": email, "password": TEST_PASSWORD}, headers=headers)
     assert response.status_code == 200, response.text
     return response.json()
 
 
 def bearer(tokens: dict) -> dict:
     return {"Authorization": f"Bearer {tokens['access_token']}"}
+
+
+class FakePushSender:
+    """
+    Stands in for FCM (Phase 7B). Records every message; `dead_tokens`
+    answer UNREGISTERED, `temporarily_down = True` makes every send a
+    retryable failure, and `crash = True` makes send() raise (FCM unreachable).
+    """
+
+    def __init__(self):
+        self.sent: list = []
+        self.dead_tokens: set[str] = set()
+        self.temporarily_down = False
+        self.crash = False
+        self.calls = 0
+
+    async def send(self, messages):
+        from app.core.push import PushResult
+
+        self.calls = self.calls + 1
+        if self.crash:
+            raise ConnectionError("FCM unreachable")
+        results = []
+        for message in messages:
+            if message.token in self.dead_tokens:
+                results.append(PushResult(token=message.token, ok=False, dead_token=True, error="UnregisteredError"))
+            elif self.temporarily_down:
+                results.append(PushResult(token=message.token, ok=False, retry=True, error="UnavailableError"))
+            else:
+                self.sent.append(message)
+                results.append(PushResult(token=message.token, ok=True))
+        return results
+
+    def titles(self) -> list[str]:
+        titles = []
+        for message in self.sent:
+            titles.append(message.title)
+        return titles
+
+
+@pytest.fixture
+def push_sender(monkeypatch) -> FakePushSender:
+    """The fake FCM, also as the process's sender (get_sender())."""
+    import app.core.push as push_module
+
+    sender = FakePushSender()
+    monkeypatch.setattr(push_module, "_sender", sender)
+    return sender
 
 
 @pytest.fixture

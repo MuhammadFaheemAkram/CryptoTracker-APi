@@ -2,7 +2,7 @@
 
 The live market over a WebSocket: what the Android and iOS apps send and receive on `GET /v1/ws`. The code is `app/stream/protocol.py`; example messages from a real session are in [`tests/fixtures/contract/stream_*_v1.json`](../tests/fixtures/contract/), and `tests/test_stream_live.py` keeps them identical to what the server sends.
 
-Version: **v1, Phase 4** (2026-12-15). Messages may gain fields at any time; existing ones are never renamed, retyped or removed within v1. Ignore types and fields you don't know.
+Version: **v1, Phase 4** (2026-12-15); Phase 7B (2026-12-16) added `auth` / `authed` / `auth_expired` and `alert`. Messages may gain fields at any time; existing ones are never renamed, retyped or removed within v1. Ignore types and fields you don't know.
 
 ---
 
@@ -12,7 +12,7 @@ Version: **v1, Phase 4** (2026-12-15). Messages may gain fields at any time; exi
 wss://<host>/v1/ws          (ws://127.0.0.1:8016/v1/ws in development)
 ```
 
-- **No login.** The market is public, so the app shows live prices on first launch. (Phase 7 adds an optional `auth` message for price alerts.)
+- **No login to connect.** The market is public, so the app shows live prices on first launch. A logged-in app sends `auth` to also receive its price alerts (Phase 7B).
 - **Every message is one JSON object in one text frame**, with a `"type"`. Binary frames are answered with an `error`.
 - **Money is text**, exactly as in REST: `"price": "67240.5"`. Times are UTC ISO-8601 with milliseconds.
 - **Compression:** the server accepts per-message deflate, which makes the list screen's traffic about 9× smaller (15 MB an hour becomes 1.6 MB, measured). Whether each client negotiates it (OkHttp, `URLSessionWebSocketTask`) is to be checked in the 7A phases; without it the stream works the same, only bigger.
@@ -31,6 +31,10 @@ phone                                   server
   │ ── subscribe {other coins} ───────────▶ │  the screen scrolled: replaces the subscription
   │ ◀───────────────────────── snapshot ─── │
   │ ── unsubscribe ───────────────────────▶ │  "Paused" in Settings, or the app went to the background
+  │ ── auth {token} ──────────────────────▶ │  logged in (Phase 7B): optional, any time
+  │ ◀─────────────────────────── authed ─── │  userId, expiresAt
+  │ ◀──────────────────────────── alert ─── │  one of YOUR price alerts fired, at once (never conflated)
+  │ ◀───────────────────── auth_expired ─── │  the access token ran out: send a fresh one
   │ ◀──────────────────────────── closing ─ │  a deploy: reconnect after retryMs
   │ ◀──── close frame (1012) ────────────── │
 ```
@@ -43,6 +47,8 @@ phone                                   server
 | `{"type": "subscribe", "coins": "all", "throttleMs": 2000}` | Every coin the market follows, including ones added later. |
 | `{"type": "unsubscribe"}` | Stop the quotes (heartbeats continue). The apps' **Paused** setting. |
 | `{"type": "ping", "id": "p1"}` | Answered with `{"type": "pong", "id": "p1"}`. `id` is optional (a short string or number). |
+| `{"type": "auth", "token": "<access token>"}` | Phase 7B. Sign this connection in: from now on your price alerts arrive as `alert`. Answered with `authed`, or `error invalid_token` (bad, expired, or a disabled account). Send it again with a refreshed token at any time; another person's token moves the connection to them. |
+| `{"type": "auth", "token": null}` | Sign out (the app logged out): answered with `authed` with `userId: null`. The market keeps flowing. |
 
 - `throttleMs` must be one of `hello.throttleOptionsMs`: `[1000, 2000, 5000]`, the apps' 1 s / 2 s / 5 s setting.
 - `coins`: at most `hello.maxCoins` (250) ids per subscribe. Ids are the catalogue's (`bitcoin`, `matic-network`), never symbols.
@@ -59,6 +65,9 @@ phone                                   server
 | `pong` | `id` (if the ping had one) | |
 | `error` | `code`, `message`, `coins` (for `unknown_coins`) | A message the server can't use. **The connection stays open.** |
 | `closing` | `reason`, `retryMs` | The server is about to close; wait `retryMs` before reconnecting (`null`: don't retry automatically). |
+| `authed` | `userId`, `expiresAt` (both `null` after a sign-out) | Phase 7B. Who this connection is now, and until when (the access token's expiry). |
+| `alert` | `notification` | Phase 7B. One of your price alerts fired. `notification` is **exactly** an item of `GET /v1/me/notifications` (decode it with the same DTO). Every one is sent, in order: alerts are never conflated like quotes. |
+| `auth_expired` | | Phase 7B. The access token this connection signed in with expired: the connection is signed out (quotes continue). Refresh the token and send `auth` again. |
 
 A quote has the same fields as in `GET /v1/market/quotes`:
 
@@ -86,6 +95,7 @@ A quote has the same fields as in `GET /v1/market/quotes`:
 | `invalid_throttle` | `throttleMs` isn't one of `throttleOptionsMs` |
 | `too_many_coins` | more than `maxCoins` ids |
 | `unknown_coins` | some ids aren't in the market (`coins` lists them); **the others are subscribed** |
+| `invalid_token` | Phase 7B. An `auth` whose token is empty, too long, invalid, expired, or a disabled account's. The connection is signed out; quotes continue. |
 
 ## Closing: codes and what to do
 
@@ -119,4 +129,5 @@ Keep-alive: the server also sends WebSocket ping frames every 20 s and closes a 
 - **The pipelines keep their shape.** Today `PriceTicker` exposes `StateFlow<Map<CoinId, Quote>>` (Android) / `CurrentValueSubject` (iOS). The WebSocket feeds the same map: `snapshot` replaces the subscribed entries, `quotes` updates them.
 - **Subscribe to what's on screen:** the list's visible coins (or `"all"` for the list screen), the detail screen's one coin, at the user's interval setting. **Paused = `unsubscribe`**, and so does going to the background (or close the socket).
 - **Reconnect:** on `closing` wait `retryMs`; on 1006 use backoff with jitter; after every reconnect send the subscribe again (the server keeps no session).
-- **Decode the fixtures:** `stream_hello_v1.json`, `stream_snapshot_v1.json`, `stream_quotes_v1.json`, `stream_heartbeat_v1.json`, `stream_error_v1.json`, `stream_pong_v1.json`, `stream_closing_v1.json`. Unknown `type`s and fields must be ignored, not crash the decoder.
+- **Decode the fixtures:** `stream_hello_v1.json`, `stream_snapshot_v1.json`, `stream_quotes_v1.json`, `stream_heartbeat_v1.json`, `stream_error_v1.json`, `stream_pong_v1.json`, `stream_closing_v1.json`, and (Phase 7B) `stream_authed_v1.json`, `stream_alert_v1.json`. Unknown `type`s and fields must be ignored, not crash the decoder.
+- **Alerts on the stream (the apps' 7B):** when logged in, send `auth` after every connect (the server keeps no session) and after every token refresh; send `auth` with `null` at logout. On `auth_expired`, refresh and send `auth` again. Show an `alert` in-app (a banner, the bell's count) and remember its `notification.id`: the FCM push for the same notification follows a fraction of a second later, so skip a push whose `notificationId` was already shown.

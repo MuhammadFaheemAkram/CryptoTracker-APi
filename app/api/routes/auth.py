@@ -21,7 +21,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
-from app.api.deps import AuthServiceDep
+from app.api.deps import AuthServiceDep, InstallationId
 from app.api.openapi_errors import errors
 from app.schemas import MeResponse, RefreshRequest, TokenResponse, UserRegister
 
@@ -46,16 +46,23 @@ async def register(user_in: UserRegister, request: Request, service: AuthService
 async def login(
     form: Annotated[OAuth2PasswordRequestForm, Depends()],
     request: Request,
+    installation_id: InstallationId,
     service: AuthServiceDep,
 ):
     """
     Form data (OAuth2 standard): `username=<email>&password=<password>`.
     (Android: `FormBody.Builder().add("username", …)`.)
 
+    Send the **`X-Installation-ID`** header from the apps (Phase 7B): any
+    other session on that installation ends, and logout will stop that
+    phone's price alerts.
+
     **429** `RATE_LIMITED` + `Retry-After` after too many attempts:
     20 per minute per IP address, 5 per minute per email.
     """
-    return await service.login(email=form.username, password=form.password, client_ip=client_ip_of(request))
+    return await service.login(
+        email=form.username, password=form.password, client_ip=client_ip_of(request), installation_id=installation_id
+    )
 
 
 @router.post("/refresh", response_model=TokenResponse, responses=errors(401, 403))
@@ -69,5 +76,5 @@ async def refresh_tokens(body: RefreshRequest, service: AuthServiceDep):
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(body: RefreshRequest, service: AuthServiceDep):
-    """Revoke this login's refresh tokens. Always 204."""
+    """Revoke this login's refresh tokens and remove its device (no more alerts there). Always 204."""
     await service.logout(body.refresh_token)

@@ -138,6 +138,15 @@ def create_access_token(user_id: uuid.UUID, expires_in: timedelta | None = None)
 
 def decode_access_token(token: str) -> uuid.UUID:
     """Verify the signature and expiry, return the user id. Raises InvalidTokenError."""
+    user_id, _ = decode_access_token_with_expiry(token)
+    return user_id
+
+
+def decode_access_token_with_expiry(token: str) -> tuple[uuid.UUID, int]:
+    """
+    The same checks, and also WHEN the token expires (seconds since 1970).
+    Phase 7B: the stream keeps a socket signed in only until then.
+    """
     try:
         payload = jwt.decode(
             token,
@@ -153,7 +162,7 @@ def decode_access_token(token: str) -> uuid.UUID:
         raise InvalidTokenError("Not an access token.")
 
     try:
-        return uuid.UUID(payload["sub"])
+        return uuid.UUID(payload["sub"]), int(payload["exp"])
     except ValueError as error:
         raise InvalidTokenError("Token subject is not a valid user id.") from error
 

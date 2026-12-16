@@ -82,3 +82,12 @@ async def get_db() -> AsyncIterator[AsyncSession]:
     """
     async with SessionLocal() as session:
         yield session
+
+
+def get_session_factory() -> async_sessionmaker:
+    """
+    Phase 7B: for code that opens its own short sessions instead of holding
+    one for a request: a WebSocket lives an hour and needs the database once,
+    for its `auth` message. A dependency, so the tests can swap in theirs.
+    """
+    return SessionLocal

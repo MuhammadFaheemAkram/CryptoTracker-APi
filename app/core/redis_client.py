@@ -8,6 +8,9 @@ WHAT REDIS HOLDS HERE: the live market, written by the ingester's leader.
     ct:market:term        STRING the fencing token of the newest leader
     ct:market:heartbeat   STRING when the leader last wrote (epoch ms)
     ct:market:batches     PUB/SUB every batch of moved quotes, as it's written
+    ct:alerts:fired       PUB/SUB the notifications a flush just wrote (Phase 7B:
+                          the API's streams relay them to signed-in phones)
+    arq:*                 the worker's queue (Phase 3; Phase 7B's push jobs too)
 
 (app/market/snapshot.py explains each one.)
 
@@ -29,6 +32,10 @@ Two kinds of client:
 from redis.asyncio import Redis
 
 from app.core.config import settings
+
+# Phase 7B: the ingester publishes the notifications it just wrote; every API
+# process's stream hub listens (app/ingester/announcer.py, app/stream/hub.py).
+ALERTS_CHANNEL = "ct:alerts:fired"
 
 _redis: Redis | None = None
 

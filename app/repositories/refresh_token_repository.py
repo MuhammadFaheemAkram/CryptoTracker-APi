@@ -1,6 +1,6 @@
 """
 RefreshTokenRepository: queries for `refresh_tokens` (carried over from FlagKit).
-(Phase 7's push notifications add a `devices` table; a session itself stays device-free.)
+Phase 7B: a session remembers its app installation (revoke_installation).
 """
 
 import uuid
@@ -49,3 +49,17 @@ class RefreshTokenRepository:
             .values(revoked_at=now)
         )
         await self.db.execute(statement)
+
+    async def revoke_installation(self, installation_id: uuid.UUID, now: datetime) -> int:
+        """
+        End EVERY active session on one app installation, whoever it belongs
+        to (Phase 7B). Called at login: one installation = one logged-in session.
+        Returns how many tokens were revoked.
+        """
+        statement = (
+            update(RefreshToken)
+            .where(RefreshToken.installation_id == installation_id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        result = await self.db.execute(statement)
+        return result.rowcount

@@ -19,7 +19,9 @@ database session.
 
 from typing import Annotated
 
-from fastapi import Depends
+import uuid
+
+from fastapi import Depends, Header
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +35,7 @@ from app.core.redis_client import get_redis_bytes
 from app.services import AuthService, MarketService, MeService
 from app.services.alert_service import AlertService, NotificationService
 from app.services.chart_service import ChartService
+from app.services.device_service import DeviceService
 from app.services.portfolio_history import PortfolioHistoryService
 from app.services.portfolio_service import PortfolioService
 from app.services.settings_service import SettingsService
@@ -84,6 +87,27 @@ async def get_me_service(db: DbSession, user: CurrentUser) -> MeService:
     return MeService(db, user)
 
 
+async def get_device_service(db: DbSession, user: CurrentUser) -> DeviceService:
+    return DeviceService(db, user)
+
+
+async def get_installation_id(
+    x_installation_id: Annotated[
+        uuid.UUID | None,
+        Header(
+            alias="X-Installation-ID",
+            description="The app installation's id (a UUID the app makes once and keeps). "
+            "Sent at login, so logging out stops this phone's price alerts (Phase 7B).",
+        ),
+    ] = None,
+) -> uuid.UUID | None:
+    """Missing = an unknown client (Swagger, curl): the session isn't tied to a device."""
+    return x_installation_id
+
+
+InstallationId = Annotated[uuid.UUID | None, Depends(get_installation_id)]
+
+
 async def get_market_service(db: DbSession) -> MarketService:
     """No user: the market is public."""
     return MarketService(db)
@@ -91,6 +115,7 @@ async def get_market_service(db: DbSession) -> MarketService:
 
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 MeServiceDep = Annotated[MeService, Depends(get_me_service)]
+DeviceServiceDep = Annotated[DeviceService, Depends(get_device_service)]
 MarketServiceDep = Annotated[MarketService, Depends(get_market_service)]
 
 

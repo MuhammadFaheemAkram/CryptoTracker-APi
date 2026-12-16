@@ -3,7 +3,7 @@ ONE PHONE'S CONNECTION to GET /v1/ws (Phase 4).
 
 Two tasks per connection, and only ONE of them ever sends:
 
-    receiver: reads what the phone sends (subscribe, unsubscribe, ping),
+    receiver: reads what the phone sends (subscribe, unsubscribe, ping, auth),
               answers by PUTTING messages in the listener's outbox
     sender:   the only writer. Sends, in this order:
                 1. the outbox (hello, snapshot, pong, error): at once
@@ -27,17 +27,28 @@ set entry, not a queue. If one send can't finish within
 stream_send_timeout_seconds, the phone is closed with `slow_consumer`
 (4008). uvicorn's send writes a frame only once the socket is writable, so
 giving up never leaves half a frame on the wire.
+
+SIGNING IN (Phase 7B)
+`auth {token}` checks the token like REST does (signature, expiry, and the
+account in the database: a disabled account can't sign in), then the hub
+files this connection under the person, so their alerts reach it. The
+sender ends it at the token's expiry with `auth_expired`: a stolen token
+can't keep a socket listening to someone's alerts forever.
 """
 
 import asyncio
 import logging
 import random
 import time
+from datetime import UTC, datetime
 
 from fastapi import WebSocket, WebSocketDisconnect
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core import clock
 from app.core.config import settings
+from app.core.security import InvalidTokenError, decode_access_token_with_expiry
+from app.repositories import UserRepository
 from app.schemas.common import utc_z_text
 from app.stream.hub import Listener, QuoteHub, reconnect_delay_ms
 from app.stream.protocol import (
@@ -52,10 +63,14 @@ from app.stream.protocol import (
     TOO_MANY_MESSAGES,
     UNKNOWN_COINS,
     INVALID_MESSAGE,
+    INVALID_TOKEN,
+    Auth,
     Ping,
     ProtocolError,
     Subscribe,
     Unsubscribe,
+    auth_expired_message,
+    authed_message,
     closing_message,
     error_message,
     heartbeat_message,
@@ -88,10 +103,11 @@ def client_ip(websocket: WebSocket) -> str:
 
 
 class StreamSession:
-    def __init__(self, websocket: WebSocket, hub: QuoteHub, listener: Listener):
+    def __init__(self, websocket: WebSocket, hub: QuoteHub, listener: Listener, sessions: async_sessionmaker | None = None):
         self.websocket = websocket
         self.hub = hub
         self.listener = listener
+        self.sessions = sessions  # Phase 7B: the database, for `auth` only
         self.opened_at = time.monotonic()
         self.sent_messages = 0
         self.sent_quotes = 0
@@ -180,6 +196,14 @@ class StreamSession:
                         continue
                     timeout = min(timeout, due - now)
 
+                # Phase 7B: the token this connection signed in with expired.
+                if listener.auth_deadline is not None:
+                    if now >= listener.auth_deadline:
+                        self.hub.sign_out(listener)
+                        listener.push(auth_expired_message())
+                        continue
+                    timeout = min(timeout, listener.auth_deadline - now)
+
                 # 3. A heartbeat when quiet; the end of the connection's life.
                 if now >= closes_at:
                     listener.close(MAX_AGE, random.randint(0, 1000))
@@ -248,6 +272,39 @@ class StreamSession:
                 self.hub.unsubscribe(listener)
             elif isinstance(request, Ping):
                 listener.push(pong_message(request.id))
+            elif isinstance(request, Auth):
+                await self.authenticate(request.token)
+
+    async def authenticate(self, token: str | None) -> None:
+        """`auth`: sign this connection in (or out, with no token). Answers authed or invalid_token."""
+        listener = self.listener
+        if token is None:
+            self.hub.sign_out(listener)
+            listener.push(authed_message(None, None))
+            return
+        try:
+            user_id, expires_epoch = decode_access_token_with_expiry(token)  # microseconds: fine on the loop
+        except InvalidTokenError:
+            self.hub.sign_out(listener)
+            listener.push(error_message(INVALID_TOKEN, "This token isn't valid (expired?). Refresh it and send auth again."))
+            return
+        user = None
+        if self.sessions is not None:
+            # A short session of its own: a socket lives an hour, a connection
+            # from the pool must not.
+            async with self.sessions() as db:
+                user = await UserRepository(db).get_by_id(user_id)
+        if user is None or not user.is_active:
+            self.hub.sign_out(listener)
+            listener.push(error_message(INVALID_TOKEN, "This account can't sign in."))
+            return
+        loop = asyncio.get_running_loop()
+        # The token's expiry in the loop's own clock (time.time() is what
+        # PyJWT checked against; the loop's clock never jumps).
+        deadline = loop.time() + max(expires_epoch - time.time(), 0)
+        self.hub.sign_in(listener, user_id, deadline)
+        expires_at = utc_z_text(datetime.fromtimestamp(expires_epoch, tz=UTC))
+        listener.push(authed_message(str(user_id), expires_at))
 
 
 async def refuse(websocket: WebSocket, reason: str, retry_ms: int | None) -> None:
@@ -260,7 +317,7 @@ async def refuse(websocket: WebSocket, reason: str, retry_ms: int | None) -> Non
         pass
 
 
-async def run_stream(websocket: WebSocket, hub: QuoteHub) -> None:
+async def run_stream(websocket: WebSocket, hub: QuoteHub, sessions: async_sessionmaker | None = None) -> None:
     ip = client_ip(websocket)
     await websocket.accept()
     if hub.draining:
@@ -278,7 +335,7 @@ async def run_stream(websocket: WebSocket, hub: QuoteHub) -> None:
         return
     listener = Listener(ip)
     hub.add(listener)
-    session = StreamSession(websocket, hub, listener)
+    session = StreamSession(websocket, hub, listener, sessions)
     listener.push(
         hello_message(
             utc_z_text(clock.utc_now()),

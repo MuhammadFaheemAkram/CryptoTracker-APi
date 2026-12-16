@@ -3,7 +3,7 @@ Price alerts and the notifications they make (Phase 7A).
 
     price_alerts    "tell me when Bitcoin goes above €65,000"
     notifications   "Bitcoin is above €65,000" (one row per firing), the
-                    in-app list; Phase 7B also pushes each one to the phones
+                    in-app list, AND the push outbox (Phase 7B, below)
 
 THE FOUR KINDS
     PRICE_ABOVE   fires when the price reaches target_price or more (in `currency`)
@@ -38,6 +38,27 @@ stale copies there are (app/ingester/alert_store.py).
 THE ID IS MADE ON THE PHONE (as transactions, Phase 6B): a retried create
 can't make two alerts.
 
+THE NOTIFICATION IS THE PUSH OUTBOX (Phase 7B)
+The statement that fires an alert also inserts its notification, with
+push_state = 'PENDING'. So "fired" and "to be pushed" are committed
+together: there's no moment where an alert fired but nobody will push it
+(the ingester crashing right after), or a push goes out for a firing that
+was rolled back. The worker then moves each row along:
+
+    PENDING  --worker claims-->  SENDING  --FCM answered-->  SENT     (a device accepted it)
+                                    |                        SKIPPED  (no device with a push token)
+                                    |                        FAILED   (every device refused, or 5 attempts)
+                                    +--temporary error--> PENDING again, later (push_next_at)
+    PENDING / SENDING older than 10 minutes -----------> EXPIRED (a price alert that late misleads)
+
+push_next_at: when the worker's sweeper may take the row. For PENDING, a
+few seconds after it was made (the job the ingester queued normally takes
+it first) or the retry time; for SENDING, when the claim (a lease) runs
+out, so a worker that died mid-send doesn't hold the row forever. A row
+taken again after a lost lease may be pushed twice: the push's collapse
+key (the notification id) makes the phone REPLACE the first one, so the
+person still sees one notification.
+
 WHY notifications.alert_id IS "SET NULL"
 Deleting an alert mustn't delete the history of what it told you. The
 notification keeps its own copy of what it said (title, body, data).
@@ -71,6 +92,15 @@ TRIGGERED = "TRIGGERED"
 ALERT_STATUSES = (ACTIVE, PAUSED, TRIGGERED)
 
 NOTIFICATION_ALERT = "PRICE_ALERT"
+
+# A notification's push (Phase 7B), see the top.
+PUSH_PENDING = "PENDING"
+PUSH_SENDING = "SENDING"
+PUSH_SENT = "SENT"
+PUSH_SKIPPED = "SKIPPED"
+PUSH_FAILED = "FAILED"
+PUSH_EXPIRED = "EXPIRED"
+PUSH_STATES = (PUSH_PENDING, PUSH_SENDING, PUSH_SENT, PUSH_SKIPPED, PUSH_FAILED, PUSH_EXPIRED)
 
 
 class PriceAlert(Base):
@@ -123,6 +153,9 @@ class Notification(Base):
         # The list, newest first (keyset pagination), and the unread count.
         Index("ix_notifications_user", "user_id", text("created_at DESC"), text("id DESC")),
         Index("ix_notifications_unread", "user_id", postgresql_where=text("read_at IS NULL")),
+        CheckConstraint(f"push_state IN ({sql_list(PUSH_STATES)})", name="push_state_known"),
+        # The worker's sweeper: only the rows still to push (a handful), never the history.
+        Index("ix_notifications_push_due", "push_next_at", postgresql_where=text("push_state IN ('PENDING', 'SENDING')")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -139,3 +172,9 @@ class Notification(Base):
     quoted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The push (Phase 7B): the outbox's columns (see the top).
+    push_state: Mapped[str] = mapped_column(String(16), server_default=PUSH_PENDING)
+    push_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    push_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pushed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when it reached SENT/SKIPPED/FAILED/EXPIRED
+    push_note: Mapped[str | None] = mapped_column(String(200))  # "2 of 2 devices", "no devices", an error

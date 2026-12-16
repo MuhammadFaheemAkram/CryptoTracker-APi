@@ -25,6 +25,7 @@ import asyncio
 import logging
 import signal
 
+from arq.connections import ArqRedis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core import clock
@@ -34,6 +35,7 @@ from app.core.redis_client import make_redis
 from app.core.database import create_db_engine
 from app.ingester.candle_store import PartitionGuard
 from app.ingester.alerts import AlertWatcher
+from app.ingester.announcer import AlertAnnouncer
 from app.ingester.engine import MarketEngine
 from app.ingester.feeds import LiveClients, make_feed_factory, open_live_clients, primary_sources_for_settings
 from app.ingester.leader import LeaderLock, LeadershipLost
@@ -48,6 +50,9 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
     """Standby -> leader -> standby ... until `stop` is set. (The tests pass the test database.)"""
     lock = LeaderLock(database_url or settings.database_url, wait_seconds=settings.lock_wait_seconds)
     redis = make_redis(timeout_seconds=REDIS_TIMEOUT_SECONDS)
+    # Phase 7B: arq's client for the push jobs (arq pickles: no text decoding).
+    queue = ArqRedis.from_url(settings.redis_url, socket_connect_timeout=REDIS_TIMEOUT_SECONDS, socket_timeout=REDIS_TIMEOUT_SECONDS)
+    announcer = AlertAnnouncer(redis, queue)
     live: LiveClients | None = None
     if settings.market_feed == "live":
         live = open_live_clients(redis)
@@ -83,6 +88,8 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
                     now=lambda: clock.utc_now(),
                     sync_seconds=settings.alert_sync_seconds,
                     reload_seconds=settings.alert_reload_seconds,
+                    announcer=announcer,
+                    push_sweep_after_seconds=settings.push_sweep_after_seconds,
                 ),
                 alert_interval_seconds=settings.alert_interval_ms / 1000,
             )
@@ -98,6 +105,7 @@ async def run_ingester(stop: asyncio.Event, database_url: str | None = None) -> 
         if live is not None:
             await live.aclose()
         await redis.aclose()
+        await queue.aclose()
         logger.info("Ingester stopped.")
 
 

@@ -40,6 +40,14 @@ The pattern is FlagKit's RevisionHub, with four differences:
    news; app/market/freshness.py), with no batch to say so. The hub keeps
    each quote's "turns stale at" moment and, when it passes, tells the
    phones watching that coin, so a phone shows "old" without polling.
+
+5. ALERTS (Phase 7B). The same subscription also listens to ct:alerts:fired,
+   where the ingester publishes each notification right after committing
+   it. The hub keeps the signed-in phones by person (`auth` on the stream)
+   and puts {"type": "alert"} in each of that person's outboxes: never
+   throttled, never conflated (an alert isn't a price; every one counts).
+   A lost message costs nothing durable: the notification is in the list,
+   and the push goes out anyway (app/services/push_delivery.py).
 """
 
 import asyncio
@@ -47,6 +55,7 @@ import heapq
 import json
 import logging
 import random
+import uuid
 from collections import Counter, deque
 from datetime import datetime, timedelta
 
@@ -55,10 +64,10 @@ from redis.exceptions import RedisError
 
 from app.core import clock
 from app.core.config import settings
-from app.core.redis_client import get_redis
+from app.core.redis_client import ALERTS_CHANNEL, get_redis
 from app.market.freshness import stale_after_seconds
 from app.market.snapshot import BATCH_CHANNEL, Snapshot, read_snapshot
-from app.stream.protocol import quote_fragment
+from app.stream.protocol import alert_message, quote_fragment
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +100,10 @@ class Listener:
         self.wake = asyncio.Event()
         self.closed_reason: str | None = None
         self.retry_ms: int | None = None
+        # Phase 7B: who signed in on this connection, and until when (the
+        # event loop's clock: the moment the token expires).
+        self.user_id: uuid.UUID | None = None
+        self.auth_deadline: float | None = None
 
     def mark(self, coin_id: str) -> None:
         self.changed_coins.add(coin_id)
@@ -121,6 +134,7 @@ class QuoteHub:
         self._by_coin: dict[str, set[Listener]] = {}
         self._all: set[Listener] = set()
         self._per_ip: Counter[str] = Counter()
+        self._by_user: dict[uuid.UUID, set[Listener]] = {}  # Phase 7B: signed-in phones
         # Running.
         self._live = asyncio.Event()
         self._supervisor: asyncio.Task | None = None
@@ -133,6 +147,7 @@ class QuoteHub:
         self.resyncs = 0
         self.redis_losses = 0
         self.stale_pushes = 0
+        self.alerts_relayed = 0
 
     # ------------------------------------------------------------------ listeners
 
@@ -156,6 +171,7 @@ class QuoteHub:
     def remove(self, listener: Listener) -> None:
         if listener not in self.listeners:
             return
+        self.sign_out(listener)
         self._unindex(listener)
         self.listeners.discard(listener)
         self._per_ip[listener.ip] -= 1
@@ -204,6 +220,59 @@ class QuoteHub:
         for coin_id in wanted:
             fragments.append(self.fragment(coin_id, now))
         return self.seq, fragments, sorted(unknown)
+
+    # ------------------------------------------------------------------ signed-in phones (Phase 7B)
+
+    def sign_in(self, listener: Listener, user_id: uuid.UUID, deadline: float) -> None:
+        """This connection is `user_id`'s until `deadline` (loop time). Replaces whoever it was."""
+        self.sign_out(listener)
+        listener.user_id = user_id
+        listener.auth_deadline = deadline
+        self._by_user.setdefault(user_id, set()).add(listener)
+
+    def sign_out(self, listener: Listener) -> None:
+        user_id = listener.user_id
+        listener.user_id = None
+        listener.auth_deadline = None
+        if user_id is None:
+            return
+        phones = self._by_user.get(user_id)
+        if phones is not None:
+            phones.discard(listener)
+            if not phones:
+                del self._by_user[user_id]
+
+    def signed_in(self, user_id: uuid.UUID) -> int:
+        return len(self._by_user.get(user_id, ()))
+
+    def handle_alerts(self, data: dict) -> int:
+        """
+        One message from ct:alerts:fired -> each notification to its owner's
+        signed-in phones (the JSON text made once, sent to all of them).
+        Returns how many messages were queued.
+        """
+        items = data.get("notifications")
+        if not isinstance(items, list):
+            logger.warning("Quote hub: ignored a malformed alerts message")
+            return 0
+        queued = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                user_id = uuid.UUID(str(item.get("userId")))
+            except ValueError:
+                continue
+            phones = self._by_user.get(user_id)
+            notification = item.get("notification")
+            if not phones or not isinstance(notification, dict):
+                continue
+            text = alert_message(json.dumps(notification, separators=(",", ":"), ensure_ascii=False))
+            for listener in phones:
+                listener.push(text)
+                queued = queued + 1
+        self.alerts_relayed = self.alerts_relayed + queued
+        return queued
 
     def unsubscribe(self, listener: Listener) -> None:
         self._unindex(listener)
@@ -346,7 +415,10 @@ class QuoteHub:
     async def _connect(self) -> None:
         redis = get_redis()
         self._pubsub = redis.pubsub()
-        await self._pubsub.subscribe(BATCH_CHANNEL)
+        # The batches FIRST in the list: Redis confirms the channels in order,
+        # so the first confirmation means the batches are flowing. (Phase 7B:
+        # the alerts ride the same connection; they need no snapshot.)
+        await self._pubsub.subscribe(BATCH_CHANNEL, ALERTS_CHANNEL)
         # Read the snapshot only once Redis CONFIRMS the subscription: from
         # then on every batch reaches us, so none can fall between the two.
         async with asyncio.timeout(5):
@@ -369,7 +441,9 @@ class QuoteHub:
                     data = json.loads(message["data"])
                 except ValueError:
                     data = None
-                if isinstance(data, dict):
+                if isinstance(data, dict) and message["channel"] == ALERTS_CHANNEL:
+                    self.handle_alerts(data)
+                elif isinstance(data, dict):
                     self.handle_batch(data)
                 else:
                     logger.warning("Quote hub: ignored a message that isn't a JSON object")

@@ -4,7 +4,11 @@
 # Phase 3: arq (the worker), websockets (Coinbase's feed), httpx (CoinGecko,
 # Coinbase REST) and certifi (CA certificates for both): the last three came
 # with fastapi[standard] already; pinned here because our code uses them
-# directly now. Phase 8 adds OpenTelemetry.
+# directly now.
+# Phase 7B: firebase-admin (FCM push). It pins httpx to exactly 0.28.1 (its
+# async sender speaks HTTP/2 through httpx), so httpx went back from 0.29.0,
+# as in ConnectHub and RoamReady; the whole suite passed on 0.28.1 first.
+# Phase 8 adds OpenTelemetry.
 fastapi[standard]==0.165.0
 uvicorn==0.54.0
 SQLAlchemy[asyncio]==2.1.9
@@ -17,5 +21,6 @@ PyJWT==2.15.1
 redis==5.3.1
 arq==0.28.0
 websockets==17.4
-httpx==0.29.0
+httpx==0.28.1
 certifi==2026.11.20
+firebase-admin==7.8.0

@@ -11,6 +11,7 @@ from app.models.portfolio import Portfolio, PortfolioTransaction
 from app.models.base import Base
 from app.models.candle import MINUTE_PARTITION_PREFIX, CandleSync, DayCandle, HourCandle, MinuteCandle
 from app.models.coin import COIN_ID_PATTERN, Coin, CoinSource, LatestQuote
+from app.models.device import Device
 from app.models.rate_limit import RateLimitCounter
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
@@ -33,6 +34,7 @@ __all__ = [
     "Coin",
     "CoinSource",
     "LatestQuote",
+    "Device",
     "RateLimitCounter",
     "RefreshToken",
     "User",

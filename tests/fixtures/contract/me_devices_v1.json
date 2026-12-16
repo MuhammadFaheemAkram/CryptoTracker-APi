@@ -1,0 +1,13 @@
+[
+  {
+    "installationId": "00000000-0000-4000-b000-000000000001",
+    "platform": "ANDROID",
+    "hasPushToken": true,
+    "appVersion": "1.0.0 (1)",
+    "osVersion": "Android 16",
+    "locale": "en-PK",
+    "timeZone": "Asia/Karachi",
+    "createdAt": "2026-12-13T12:00:30.000Z",
+    "lastSeenAt": "2026-12-13T12:00:30.000Z"
+  }
+]

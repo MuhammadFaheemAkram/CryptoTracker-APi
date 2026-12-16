@@ -293,3 +293,40 @@ A repeating "above 65,000" with a price wobbling 64,999 / 65,001 would notify ev
 ### Never hold the one connection long
 The leader has ONE connection, and the lock check waits for it and gives up after 2 s. The full reload of 100,000 alerts in one query held it for 370 ms: at ~550,000 alerts the leader would have stepped down every 10 minutes. Now it loads pages of 5,000 (≈ 21 ms each) on an index that matches the page order, with the event loop free between pages.
 
+
+---
+
+## Phase 7B: The Alert Reaches the Phone
+
+### The outbox is the row you already write
+"Fire the alert" and "send the push" are two jobs, and doing them as two writes leaves a gap: crash between them and a push is lost (or sent for an alert that never fired). The transactional outbox closes the gap by writing the message to send in the same transaction as the event. Here the notification row IS the outbox: the firing statement writes it with `push_state = 'PENDING'`, and the worker moves it along. Android analogy: WorkManager's own database — you enqueue work in a transaction, and it runs even if the app dies right after.
+
+### A hint for speed, a sweep for truth
+After each flush the ingester announces the new ids (Redis publish + an arq job): that's the fast path, a push about 200 ms after the price. If Redis is down or the message is lost, nothing is lost: every 5 s the worker sweeps rows whose `push_next_at` has passed. The announcement can fail freely because the row doesn't depend on it. Same shape as 7A's polling: the database is the truth, messages only make things faster.
+
+### Leases, not locks, around slow calls
+The worker claims rows (`SENDING`, a 60 s lease), commits, and only then calls FCM: no transaction stays open while Google answers. If the worker dies, the lease runs out and the sweeper takes the row again. If it was only slow, its late result must not win: the record is `WHERE push_state = 'SENDING'`, so a row someone else already finished stays as it is. Phase 2's fencing token in a new place.
+
+### At least once, shown once
+FCM might accept a push a moment before the worker dies; the row then goes again. Exactly-once delivery to a phone can't be built, so make the duplicate harmless: every push carries a collapse key (`alert-<alertId>`), and the phone replaces rather than adds. The stream's `alert` and the push carry the same `notificationId` for the same reason.
+
+### A queue in PostgreSQL: SKIP LOCKED
+`SELECT … FOR UPDATE SKIP LOCKED LIMIT n` gives each worker rows nobody else holds, without waiting. Two sweepers at once split the rows by timing (a test saw 38/22) and never take the same one. The limit keeps one run small after an outage: a backlog goes out in bounded runs.
+
+### Retry the temporary, stop the permanent, drop the stale
+FCM's answer decides: a dead token (app uninstalled) is forgotten and never retried; a temporary error (quota, Google unavailable) waits 2, 4, 8 … at most 60 s, up to 5 attempts; and a push that couldn't go out within 10 minutes is `EXPIRED` — "Bitcoin above $65,000" may no longer be true. Correct retries need all three.
+
+### A partial index sized by the work
+The sweeper runs every 5 s for ever and usually finds nothing. An index on `push_next_at` only for PENDING / SENDING rows holds just the in-flight rows (8 KB next to a million delivered ones): 0.5 ms per sweep instead of a 270 ms scan that grows with history.
+
+### One crash, one buzz
+When several of one person's alerts are delivered together, they become one push: "4 price alerts" with three titles. The notifications list still has all four.
+
+### A device is an installation, not a person
+The app makes an id once per installation and sends it at login. Sessions and the FCM token hang off it, which makes three things simple: logout stops that phone's pushes; logging in as someone else on the same phone takes it over (the old sessions end, the old device row goes); and a token can only belong to one installation.
+
+### A permission on a long-lived connection must expire too
+The stream's `auth` checks the token once, but the connection can live an hour or more. The server keeps each connection's deadline and signs it out at that moment (`auth_expired`), so an old token can't keep listening. The deadline is stored in the event loop's clock, which never jumps when the system clock is corrected.
+
+### State conflates, events don't
+On the same socket, quotes are state (only the newest price matters, so they're merged) and alerts are events (each one counts, in order). Mixing those up would drop alerts under load.

@@ -306,9 +306,9 @@ async def test_a_jump_over_several_alerts_fires_them_all_in_one_statement(user_c
     statements = []
     real_fire = alerts_module.fire
 
-    async def counting_fire(lock, requests, now):
+    async def counting_fire(lock, requests, now, *rest):
         statements.append(len(requests))
-        return await real_fire(lock, requests, now)
+        return await real_fire(lock, requests, now, *rest)
 
     monkeypatch.setattr(alerts_module, "fire", counting_fire)
     assert await rig.flush() == (3, 0)

@@ -9,10 +9,20 @@ Every message is ONE JSON object in ONE text frame, with a "type".
     subscribe {coins, throttleMs}            hello {protocol, heartbeatMs, throttleOptionsMs, ...}
     unsubscribe                              snapshot {seq, quotes}   (after every subscribe)
     ping {id?}                               quotes {seq, quotes}     (what moved, at the phone's pace)
-                                             heartbeat {seq, serverTime}
+    auth {token | null}      (Phase 7B)      heartbeat {seq, serverTime}
                                              pong {id?}
                                              error {code, message}    (the connection stays open)
                                              closing {reason, retryMs} (then the server closes)
+                                             authed {userId, expiresAt}   (Phase 7B: the answer to auth)
+                                             alert {notification}         (Phase 7B: one of your alerts fired)
+                                             auth_expired                 (Phase 7B: send a fresh token)
+
+SIGNING IN IS OPTIONAL AND PER CONNECTION (Phase 7B)
+The market stays public: a phone that never sends `auth` gets exactly the
+v1 stream. A signed-in phone ALSO gets its alerts the moment they fire.
+The same access token as REST; the socket stays signed in until that token
+expires (then `auth_expired`: refresh it and send `auth` again). `auth`
+with a null token signs this connection out (the app logged out).
 
 This module is PURE: it parses what a phone sent and builds what the server
 sends, and knows nothing about sockets, Redis or time. That makes every
@@ -62,6 +72,7 @@ INVALID_COINS = "invalid_coins"  # "coins" is not "all" or a list of coin ids
 INVALID_THROTTLE = "invalid_throttle"  # throttleMs is not one of throttleOptionsMs
 TOO_MANY_COINS = "too_many_coins"
 UNKNOWN_COINS = "unknown_coins"  # some ids aren't in the market: the rest are subscribed
+INVALID_TOKEN = "invalid_token"  # Phase 7B: auth with a bad, expired or disabled account's token
 
 COIN_ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")  # the same rule as coins.id (app/models/coin.py)
 ALL = "all"
@@ -92,8 +103,17 @@ class Ping:
     id: str | int | None
 
 
-def parse_client_message(text: str, max_coins: int, throttle_options_ms: list[int]) -> Subscribe | Unsubscribe | Ping:
-    """A phone's text frame -> one of the three messages, or ProtocolError."""
+@dataclass(frozen=True)
+class Auth:
+    token: str | None  # None = sign this connection out
+
+
+# A JWT is a few hundred characters; the message limit (4 KB) bounds it anyway.
+MAX_TOKEN_LENGTH = 2048
+
+
+def parse_client_message(text: str, max_coins: int, throttle_options_ms: list[int]) -> Subscribe | Unsubscribe | Ping | Auth:
+    """A phone's text frame -> one of the four messages, or ProtocolError."""
     try:
         message = json.loads(text)
     except ValueError:
@@ -130,7 +150,13 @@ def parse_client_message(text: str, max_coins: int, throttle_options_ms: list[in
             raise ProtocolError(INVALID_MESSAGE, "A ping's id is a short string or number.")
         return Ping(ping_id)
 
-    raise ProtocolError(INVALID_MESSAGE, 'Unknown "type": expected subscribe, unsubscribe or ping.')
+    if kind == "auth":
+        token = message.get("token")
+        if token is not None and (not isinstance(token, str) or len(token) == 0 or len(token) > MAX_TOKEN_LENGTH):
+            raise ProtocolError(INVALID_TOKEN, "token is your access token, or null to sign out.")
+        return Auth(token)
+
+    raise ProtocolError(INVALID_MESSAGE, 'Unknown "type": expected subscribe, unsubscribe, ping or auth.')
 
 
 # --- What the server sends ---------------------------------------------------------
@@ -197,3 +223,21 @@ def error_message(code: str, message: str, coins: list[str] | None = None) -> st
 
 def closing_message(reason: str, retry_ms: int | None) -> str:
     return to_text({"type": "closing", "reason": reason, "retryMs": retry_ms})
+
+
+def authed_message(user_id: str | None, expires_at: str | None) -> str:
+    """The answer to `auth`: who this connection is now (null: nobody)."""
+    return to_text({"type": "authed", "userId": user_id, "expiresAt": expires_at})
+
+
+def auth_expired_message() -> str:
+    return to_text({"type": "auth_expired"})
+
+
+def alert_message(notification_text: str) -> str:
+    """
+    One of your alerts fired. `notification_text` is GET /me/notifications'
+    JSON for it, made once by the ingester (app/ingester/announcer.py) and
+    re-sent as is: the apps decode it with the same DTO.
+    """
+    return '{"type":"alert","notification":' + notification_text + "}"

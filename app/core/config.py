@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "CryptoTracker API"
-    app_version: str = "0.7.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.7.1"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -261,6 +261,30 @@ class Settings(BaseSettings):
     alert_sync_seconds: float = Field(default=1.0, gt=0, le=60)
     # ... and reloads the whole book this often (removes deleted alerts it still holds).
     alert_reload_seconds: float = Field(default=600.0, gt=0)
+
+    # --- Phase 7B: push (app/core/push.py, app/services/push_delivery.py) ---------
+    # fcm: Firebase Cloud Messaging with the service-account key below (kept in
+    # secrets/, never in git). log (the default): every push goes to the log,
+    # nothing leaves the machine; development without a Firebase project.
+    push_provider: Literal["log", "fcm"] = "log"
+    firebase_credentials_file: str | None = None
+    # A price alert not pushed within this long isn't pushed (EXPIRED): "Bitcoin
+    # above $65,000" twenty minutes late, after it fell back, misleads.
+    push_expiry_seconds: float = Field(default=600, ge=10, le=86_400)
+    # How long FCM keeps trying a phone that's offline (its own queue).
+    push_ttl_seconds: int = Field(default=3600, ge=0, le=2_419_200)
+    # Attempts per notification (temporary FCM errors), then FAILED.
+    push_max_attempts: int = Field(default=5, ge=1, le=20)
+    # A worker's claim on a row it's sending; then the sweeper may take it again.
+    push_lease_seconds: float = Field(default=60, ge=5, le=3600)
+    # The sweeper takes a PENDING row this long after it was made (the job the
+    # ingester queues normally takes it within a second).
+    push_sweep_after_seconds: float = Field(default=5, ge=0, le=600)
+    # More alerts than this for one person in one delivery become ONE summary
+    # push ("3 price alerts"): a crash firing 8 alerts mustn't buzz 8 times.
+    push_summary_above: int = Field(default=1, ge=1, le=20)
+    # Installations not seen (PUT /me/devices) for this long are removed.
+    device_stale_days: int = Field(default=60, ge=1, le=3650)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"

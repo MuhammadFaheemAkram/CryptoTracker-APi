@@ -5,6 +5,7 @@ What the Android and iOS apps can rely on. Fields may be **added** at any time; 
 Version: **v1, Phase 3** (2026-12-14).
 - Phase 2 added `GET /v1/market/quotes` and live prices (`source: simulated`).
 - Phase 3 added real prices (`source: coinbase` / `coingecko`) and `quote.stale`.
+- Phase 7B added devices (`/v1/me/devices`), the optional `X-Installation-ID` header at login, and push notifications for price alerts.
 
 Nothing existing changed.
 
@@ -182,11 +183,13 @@ Signing in is optional: the market works without it. From Phase 6 an account kee
 | Call | Body | Answer |
 | --- | --- | --- |
 | `POST /v1/auth/register` | JSON `{name, email, password}` | `201` + account · `409 EMAIL_TAKEN` · `429` (10/min per IP) |
-| `POST /v1/auth/login` | **form** `username=<email>&password=…` | `200 {access_token, token_type, expires_in, refresh_token, refresh_expires_in}` · `401` · `429` (20/min per IP, 5/min per email) |
+| `POST /v1/auth/login` | **form** `username=<email>&password=…`; header `X-Installation-ID: <uuid>` (Phase 7B, optional) | `200 {access_token, token_type, expires_in, refresh_token, refresh_expires_in}` · `401` · `429` (20/min per IP, 5/min per email) |
 | `POST /v1/auth/refresh` | JSON `{"refresh_token": …}` | `200` new pair; the old refresh token stops working. Reusing an old one ends that login (`401`). |
-| `POST /v1/auth/logout` | JSON `{"refresh_token": …}` | `204`, always |
+| `POST /v1/auth/logout` | JSON `{"refresh_token": …}` | `204`, always; also removes that installation's device (no more pushes) |
 | `GET /v1/me` | `Authorization: Bearer <access_token>` | `{id, email, name, createdAt}` |
 | `PATCH /v1/me` | `{"name": …}` | the account |
+
+**`X-Installation-ID` (Phase 7B):** a UUID the app makes once per installation and keeps (Android: DataStore; iOS: Keychain is NOT right here, it survives reinstalls; use `UserDefaults`). Send it at login: the login is tied to that installation, and logging in on it **ends any older session on it** and removes someone else's device row there (a shared phone never gets the previous person's alerts). A header that isn't a UUID is a `422`; without the header the login works as before, tied to no device.
 
 Token fields are snake_case (the OAuth2 standard names them). Access tokens last 60 minutes, refresh tokens 30 days. Everything under `/v1/me` and `/v1/auth` is `Cache-Control: private, no-store`.
 
@@ -309,6 +312,36 @@ A notification:
 - `data` has the same facts as values, for the app's own list: `alertId`, `alertKind`, `coinId`, `currency`, `target` (text) or `targetPct`, `value` (text, the price that fired it, in `currency`), `change24hPct`, `priceUsd`. Tapping it opens Coin Detail for `coinId`.
 - `quotedAt`: when the price that fired it was true (the exchange's time). `alertId` is `null` once the alert is deleted; the notification stays.
 
+### Devices and push (Phase 7B, login required)
+
+Where you're logged in, and where price alerts are pushed (FCM; on iOS FCM goes through APNs).
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/me/devices` | | `[...]` most recently seen first ([`me_devices_v1.json`](../tests/fixtures/contract/me_devices_v1.json)) |
+| `PUT /v1/me/devices/{installationId}` | `{platform, pushToken, appVersion, osVersion, locale, timeZone}` | `200` the device · `422` |
+| `DELETE /v1/me/devices/{installationId}` | | `204`, always (also for ids that aren't yours) |
+
+- **Send the PUT** after every login, on every app start, and whenever FCM gives a new token (`onNewToken` / `messaging(_:didReceiveRegistrationToken:)`). It's idempotent, and it keeps `lastSeenAt` fresh: devices not seen for **60 days** are removed.
+- `platform`: `ANDROID` or `IOS`. `pushToken`: the FCM registration token, or `null` = this device gets no pushes (notifications turned off). `locale` is language-region (`en-PK`); `timeZone` an IANA name (`Asia/Karachi`). Unknown fields are a `422`.
+- **One installation per token, one person per installation:** a token registered by another installation moves here; the same installation PUT by another person becomes theirs. The token itself is never sent back (`hasPushToken`).
+- A token FCM reports as dead (app uninstalled) is removed from its device by the server.
+
+**What a push looks like:**
+
+| | One alert | Several in the same second (a crash) |
+| --- | --- | --- |
+| title / body | the notification's own ("Bitcoin above €65,000" / "BTC is at €65,120.40 (+3.12% in 24 h).") | "3 price alerts" / "Bitcoin below $60,000 · Ethereum below $3,000 · Solana below $120 and 2 more" |
+| `data` (all text) | `type: "alert"`, `notificationId`, `coinId`, `alertId` | `type: "alerts"`, `count`, `notificationId` (the newest) |
+| Android channel | `price_alerts` (create it in the app: "Price alerts", importance high) | same |
+| collapse key | `alert-<alertId>`: the next firing of a repeating alert **replaces** the previous one on the phone | `alerts-<newest id>` |
+
+- **Tap:** `type: alert` opens Coin Detail for `coinId`; `type: alerts` opens the notifications screen. Then mark it read (`POST /v1/me/notifications/{id}/read`).
+- **Pushes are "at least once":** in rare cases (a worker dies after FCM accepted) the same push is sent twice. The collapse key makes the phone show it once.
+- **Only fresh alerts are pushed:** a push not delivered within 10 minutes is given up (the alert is old news; the notification stays in the list). FCM itself keeps an undelivered push for at most 1 hour (phone off).
+- **Logged out / no device:** nothing is pushed; the notification is still in `GET /v1/me/notifications`.
+- **While the app is open,** the stream's `alert` message brings the same notification at once ([STREAM_PROTOCOL.md](STREAM_PROTOCOL.md)); the app can show it in-app and ignore the push that follows (same `notificationId`).
+
 ---
 
 ## For the app phases (7A)
@@ -322,4 +355,5 @@ A notification:
 - The portfolio (Phase 6B): decode `portfolio_transaction_v1.json`, `portfolio_v1.json`, `portfolio_history_v1.json`. The holding editor becomes a transaction editor (Buy / Sell / Transfer in, fee, currency, date); Room / SwiftData keep the transactions as the offline copy, and unsent creates keep their ids. Money from the API is `BigDecimal` / `Decimal`; percentages are plain numbers.
 - Your data (Phase 6A): decode `me_watchlist_v1.json`, `me_settings_v1.json`, `fx_v1.json`. Android's watchlist becomes the server's order (newest first is available with `"position": "TOP"`); iOS's `sortIndex` is set from the array index after each answer.
 - Price alerts (Phase 7A, used by the apps' 7B): decode `alerts_v1.json` and `notifications_v1.json`. The alerts screen creates with a phone-made id; show `armed: false` as "waiting for the price to move back"; a notification's `data.coinId` opens Coin Detail.
+- Devices and push (Phase 7B): make and keep an installation id; send it as `X-Installation-ID` at login; `PUT /v1/me/devices/{id}` after login, on start and on a new FCM token; create the `price_alerts` channel; route taps by `data.type`; de-duplicate the push and the stream's `alert` by `notificationId`. Decode `me_devices_v1.json`.
 - Symbols and names change (Render's `RNDR` became `RENDER` in Phase 3's first catalogue refresh). Key everything by `id`.

@@ -11,11 +11,15 @@ from app.stream.protocol import (
     INVALID_COINS,
     INVALID_MESSAGE,
     INVALID_THROTTLE,
+    INVALID_TOKEN,
     TOO_MANY_COINS,
+    Auth,
     Ping,
     ProtocolError,
     Subscribe,
     Unsubscribe,
+    alert_message,
+    authed_message,
     closing_message,
     parse_client_message,
     quote_fragment,
@@ -64,10 +68,26 @@ def test_unsubscribe_ping_and_anything_else():
     assert parse({"type": "ping", "id": 42}) == Ping(42)
     assert refused({"type": "ping", "id": {"x": 1}}) == INVALID_MESSAGE
     assert refused({"type": "ping", "id": "x" * 65}) == INVALID_MESSAGE
-    assert refused({"type": "auth", "token": "…"}) == INVALID_MESSAGE  # Phase 7
     assert refused({"coins": "all"}) == INVALID_MESSAGE
     assert refused("not json") == INVALID_MESSAGE
     assert refused("[1, 2]") == INVALID_MESSAGE
+
+
+def test_auth_takes_a_token_or_null_and_nothing_else():
+    """Phase 7B: the only message with a secret in it; its shape is all the parser checks."""
+    assert parse({"type": "auth", "token": "eyJhbGciOi.x.y"}) == Auth("eyJhbGciOi.x.y")
+    assert parse({"type": "auth", "token": None}) == Auth(None)
+    assert parse({"type": "auth"}) == Auth(None)  # a missing token is a sign-out too
+    assert refused({"type": "auth", "token": ""}) == INVALID_TOKEN
+    assert refused({"type": "auth", "token": 42}) == INVALID_TOKEN
+    assert refused({"type": "auth", "token": "x" * 2049}) == INVALID_TOKEN
+
+
+def test_authed_and_alert_messages_are_valid_json_around_the_notification():
+    assert json.loads(authed_message("u1", "2026-12-16T15:00:00.000Z")) == {"type": "authed", "userId": "u1", "expiresAt": "2026-12-16T15:00:00.000Z"}
+    assert json.loads(authed_message(None, None)) == {"type": "authed", "userId": None, "expiresAt": None}
+    notification = {"id": "n1", "title": "Bitcoin above €65,000", "data": {"value": "65120.4"}}
+    assert json.loads(alert_message(json.dumps(notification, ensure_ascii=False))) == {"type": "alert", "notification": notification}
 
 
 def test_quotes_are_built_from_ready_made_fragments_and_are_valid_json():

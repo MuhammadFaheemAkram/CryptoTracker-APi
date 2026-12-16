@@ -19,6 +19,12 @@ THE WORKER (Phase 3): scheduled background jobs, with arq.
                                                           (the first run: everything since 2010),
                                                           then final rates for provisional transactions (6B)
 
+    Phase 7B, push (app/services/push_delivery.py):
+    after every flush that fired  push_alerts_job         queued by the ingester: those notifications, now
+    every 5 s                     sweep_pushes_job        the outbox's safety net: what nobody took, retries,
+                                                          expiry (10 min), lost leases
+    daily 03:40                   prune_devices_job       installations not seen for 60 days
+
 WHY A THIRD PROCESS
 The API answers requests; the ingester leads the market. A slow CoinGecko
 call must delay neither, and neither should restart because of it. arq runs
@@ -33,7 +39,9 @@ And the CoinGecko budget is shared through Redis whatever runs
 Android analogy: WorkManager's PeriodicWorkRequest, with unique work names.
 """
 
+import asyncio
 import logging
+import uuid
 
 from arq import cron
 from arq.connections import RedisSettings
@@ -41,6 +49,7 @@ from arq.connections import RedisSettings
 from app.core import clock
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.push import FcmPushSender, get_sender
 from app.core.redis_client import make_redis
 from app.integrations.coinbase import CoinbaseCandles, CoinbaseError, fetch_products
 from app.integrations.coingecko import CoinGeckoClient, CoinGeckoError
@@ -52,7 +61,9 @@ from app.services.candle_partitions import maintain_partitions
 from app.services.candle_sync import bump_generations, refresh_sparklines, rollup_recent, sync_candles
 from app.services.catalogue_refresh import refresh_catalogue
 from app.services.fx import refresh_rates
+from app.services.device_service import remove_stale_devices
 from app.services.portfolio_service import refix_provisional_rates
+from app.services.push_delivery import claim_by_ids, claim_due, deliver
 from app.services.sources_refresh import refresh_sources
 
 logger = logging.getLogger("app.worker")
@@ -79,7 +90,19 @@ async def startup(ctx: dict) -> None:
     ctx["coinbase_http"] = make_http_client(settings.coinbase_rest_url)
     ctx["coinbase_candles"] = make_coinbase_candles(ctx["app_redis"], ctx["coinbase_http"])
     ctx["fx_http"] = make_http_client(settings.fx_base_url)
-    logger.info("Worker started (CoinGecko key: %s).", "yes" if settings.coingecko_api_key else "no, keyless")
+    ctx["push"] = get_sender()
+    if isinstance(ctx["push"], FcmPushSender):
+        # The first FCM call costs ~1 s (an OAuth token + a connection): pay it
+        # now, not on the first alert. Never blocks the start for long.
+        try:
+            async with asyncio.timeout(10):
+                logger.info("Push: %s.", await ctx["push"].warm_up())
+        except Exception as error:  # noqa: BLE001 - the worker must start anyway
+            logger.warning("Push: FCM warm-up failed (%s: %s); pushes will retry.", type(error).__name__, error)
+    logger.info(
+        "Worker started (CoinGecko key: %s; push: %s).",
+        "yes" if settings.coingecko_api_key else "no, keyless", settings.push_provider,
+    )
 
 
 async def shutdown(ctx: dict) -> None:
@@ -167,6 +190,40 @@ async def refresh_fx_job(ctx: dict) -> str:
     return f"{added} rates added, {refixed} transactions given their final rate"
 
 
+async def push_alerts_job(ctx: dict, notification_ids: list[str]) -> str:
+    """
+    Queued by the ingester right after a flush committed these notifications
+    (app/ingester/announcer.py). Rows the sweeper already took, or that are
+    too old, simply aren't claimed.
+    """
+    ids = []
+    for value in notification_ids:
+        ids.append(uuid.UUID(value))
+    async with SessionLocal() as db:
+        claimed = await claim_by_ids(db, ids, clock.utc_now())
+        report = await deliver(db, ctx["push"], claimed)
+    if report.notifications:
+        logger.info("Pushed: %s.", report)
+    return str(report)
+
+
+async def sweep_pushes_job(ctx: dict) -> str:
+    """The outbox's safety net (see the top): usually finds nothing."""
+    async with SessionLocal() as db:
+        claimed, expired, given_up = await claim_due(db, clock.utc_now())
+        report = await deliver(db, ctx["push"], claimed)
+    if report.notifications or expired or given_up:
+        logger.info("Push sweep: %s; %s expired, %s given up.", report, expired, given_up)
+    return f"{report}; {expired} expired, {given_up} given up"
+
+
+async def prune_devices_job(ctx: dict) -> str:
+    async with SessionLocal() as db:
+        removed = await remove_stale_devices(db, clock.utc_now(), settings.device_stale_days)
+        await db.commit()
+    return f"{removed} installations not seen for {settings.device_stale_days} days removed"
+
+
 def every_n_minutes(n: int, offset: int = 0) -> set[int]:
     minutes = set()
     for minute in range(offset % n, 60, n):
@@ -176,7 +233,8 @@ def every_n_minutes(n: int, offset: int = 0) -> set[int]:
 
 class WorkerSettings:
     functions = [refresh_catalogue_job, refresh_sources_job, maintain_candles_job, sync_candles_job,
-                 rollup_candles_job, sparklines_job, refresh_fx_job]
+                 rollup_candles_job, sparklines_job, refresh_fx_job, push_alerts_job, sweep_pushes_job,
+                 prune_devices_job]
     cron_jobs = [
         cron(refresh_catalogue_job, minute=every_n_minutes(settings.catalogue_refresh_minutes), run_at_startup=True),
         cron(refresh_sources_job, minute={7, 37}, run_at_startup=True),
@@ -191,9 +249,17 @@ class WorkerSettings:
         # The ECB publishes around 16:00 Frankfurt time on business days: an
         # hourly check has it here within the hour, for one small request.
         cron(refresh_fx_job, minute={17}, run_at_startup=True),
+        # Phase 7B. Every 5 s: the queued job takes nearly every row first, so
+        # a sweep is one index read that finds nothing.
+        cron(sweep_pushes_job, second=set(range(0, 60, 5)), run_at_startup=True),
+        cron(prune_devices_job, hour={3}, minute={40}),
     ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     on_startup = startup
     on_shutdown = shutdown
     job_timeout = 120
-    max_jobs = 4
+    # Phase 7B: push jobs run next to a long candle sync without waiting.
+    max_jobs = 8
+    # arq looks for queued jobs this often (its default is 0.5 s): a price
+    # alert's push waits for this poll, so it's part of trigger -> push.
+    poll_delay = 0.1

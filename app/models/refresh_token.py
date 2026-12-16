@@ -1,7 +1,8 @@
 """
 The `refresh_tokens` table: one row per refresh token ever issued.
-Carried over from FlagKit. (Push notifications in Phase 7 get their own
-`devices` table; a login session doesn't need to know its device.)
+Carried over from FlagKit. Phase 7B adds `installation_id`: WHICH copy of
+the app the login was made on (the X-Installation-ID header), so logging out
+there also stops that phone's pushes (app/models/device.py).
 
     login                      -> token A   (a new FAMILY = one logged-in device)
     refresh with A             -> token B   (A is revoked, A.replaced_by = B)
@@ -38,6 +39,10 @@ class RefreshToken(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # All tokens descended from one login share a family id.
     family_id: Mapped[uuid.UUID] = mapped_column(index=True)
+
+    # Phase 7B: the app installation this login belongs to (NULL: Swagger,
+    # curl, an app that doesn't send the header). Kept through refreshes.
+    installation_id: Mapped[uuid.UUID | None] = mapped_column(index=True)
 
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

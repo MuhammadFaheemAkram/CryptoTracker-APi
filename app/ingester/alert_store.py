@@ -25,14 +25,20 @@ Only alerts that still match (same version, still active, still armed) are
 in `fired`, and only those get a notification. An alert edited, paused or
 deleted a millisecond earlier simply isn't fired. A second leader, a retry,
 a stale copy in memory: all end at this WHERE, which PostgreSQL evaluates
-under the row's lock. (Phase 7B adds the outbox row to the same statement.)
+under the row's lock.
+
+THE PUSH OUTBOX IS THE SAME ROW (Phase 7B): the notification is inserted
+with push_state = 'PENDING' (app/models/alert.py), so "fired" and "to be
+pushed" commit together. After the statement, the watcher tells Redis
+(app/ingester/announcer.py): the worker pushes, the API's stream relays.
+If that message is lost, the worker's sweeper still finds the PENDING row.
 """
 
 import json
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import text
@@ -97,9 +103,11 @@ fired AS (
     RETURNING a.id, a.user_id, a.coin_id, a.version, a.status
 ),
 notified AS (
-    INSERT INTO notifications (id, user_id, alert_id, coin_id, kind, title, body, data, quoted_at, created_at)
+    INSERT INTO notifications (id, user_id, alert_id, coin_id, kind, title, body, data, quoted_at, created_at,
+                               push_state, push_attempts, push_next_at)
     SELECT f.notification_id, fired.user_id, fired.id, fired.coin_id, 'PRICE_ALERT',
-           f.title, f.body, CAST(f.data AS jsonb), f.quoted_at, :now
+           f.title, f.body, CAST(f.data AS jsonb), f.quoted_at, :now,
+           'PENDING', 0, :push_sweep_at
     FROM fired JOIN f ON f.alert_id = fired.id
 )
 SELECT fired.id, fired.version, fired.status FROM fired
@@ -186,8 +194,14 @@ async def load_changed_alerts(lock: LeaderLock, since: datetime) -> list[Watched
     return alerts
 
 
-async def fire(lock: LeaderLock, requests: list[FireRequest], now: datetime) -> dict[uuid.UUID, tuple[int, str]]:
-    """Fire what still may fire. Returns {alert id: (its new version, its new status)} for those that did."""
+async def fire(
+    lock: LeaderLock, requests: list[FireRequest], now: datetime, push_sweep_after: timedelta = timedelta(seconds=5)
+) -> dict[uuid.UUID, tuple[int, str]]:
+    """
+    Fire what still may fire. Returns {alert id: (its new version, its new
+    status)} for those that did. `push_sweep_after`: when the worker's sweeper
+    may take the notification if the queued job hasn't (Phase 7B).
+    """
     if len(requests) == 0:
         return {}
     parameters = {
@@ -200,6 +214,7 @@ async def fire(lock: LeaderLock, requests: list[FireRequest], now: datetime) -> 
         "data": [],
         "quoted_at": [],
         "now": now,
+        "push_sweep_at": now + push_sweep_after,
     }
     for request in requests:
         parameters["alert_ids"].append(request.alert.id)

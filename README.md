@@ -14,7 +14,8 @@ The backend for **CryptoTracker** (Android + iOS): a live crypto market, watchli
 - Phase 5 committed (`ba2d520`): candles and charts: minute candles from the ingester (daily partitions, 14 days), replaced by Coinbase's own every 5 minutes; hours and days rolled up by the worker; first-run history; `GET /v1/market/coins/{id}/chart?range=LIVE|1D|7D|1M|1Y|ALL`, cached until its next bucket closes; the 24 h change and the sparklines from our own candles.
 - Phase 6A committed (`2db6af1`): your data, part 1: a watchlist in your own order (fractional keys, idempotent star / unstar, a one-time import of the phone's stars), settings that follow you to a new phone (currency, appearance), and real currency conversion from the ECB's daily rates (`GET /v1/fx`).
 - Phase 6B committed (`1640ab2`): the portfolio as a ledger: BUY / SELL / TRANSFER_IN with ids made on the phone (a retry never buys twice), FIFO cost basis and realized / unrealized profit, `409 INSUFFICIENT_BALANCE` at any moment with a race test, every transaction at its day's exchange rate (provisional rates made final by the worker), the value history, and the one-time import of the phone's holdings.
-- **Phase 7A built, waiting for review:** price alerts (Phase 7 split: 7A alerts and in-app notifications, 7B push and the stream's `alert` message). Above / below a price in your own currency, or a 24 h move; one-time or repeating with a margin; checked in the leading ingester against every fresh price (3.5 µs against 100,000 alerts), fired exactly once by one conditional statement that also writes the notification; never from stale or seed prices. Findings and numbers: [docs/PHASE_7A_SUMMARY.md](docs/PHASE_7A_SUMMARY.md).
+- Phase 7A committed (`cc9c2f6`): price alerts. Above / below a price in your own currency, or a 24 h move; one-time or repeating with a margin; checked in the leading ingester against every fresh price (3.5 µs against 100,000 alerts), fired exactly once by one conditional statement that also writes the notification; never from stale or seed prices.
+- **Phase 7B built, waiting for review:** the alert reaches the phone. Devices (installation + FCM token; login takes a shared phone over, logout stops its pushes); the notification row is the push outbox, written by the same firing statement; the ingester announces each flush on Redis (to the stream) and queues a push job (to the worker); the worker pushes through FCM (one summary for several, dead tokens forgotten, retries with backoff, a sweeper for anything lost); the stream's `auth` / `alert` messages for the open app. Live: the exchange's time → on the stream p50 287 ms, → pushed p50 355 ms; real FCM answers in p50 213 ms (the worker warms it up at start). Findings and numbers: [docs/PHASE_7B_SUMMARY.md](docs/PHASE_7B_SUMMARY.md).
 
 Port **8016** (8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub, 8008 DevJourney, 8010 RoamReady, 8012 TrackLite, 8014 FlagKit).
 
@@ -72,6 +73,7 @@ createdb -h localhost -O cryptotracker_api_user cryptotracker_test_db
 - `DEMO_USER_PASSWORD` (the seeded demo account);
 - `MARKET_FEED=live` for real prices (Phase 3; the default is `simulated`, the apps' random walk, which needs no internet);
 - optionally `CANDLE_BACKFILL=true|false` (Phase 5): whether the worker loads history from the exchanges. The default follows `MARKET_FEED`: on with `live`, off with `simulated` (a random walk has no history to agree with);
+- optionally `PUSH_PROVIDER=fcm` and `FIREBASE_CREDENTIALS_FILE=secrets/firebase-service-account.json` (Phase 7B): real push notifications through Firebase Cloud Messaging (project `cryptotracker-2dec6`). The default `log` writes each push to the worker's log instead. The service-account key goes in `secrets/` (git-ignored, `chmod 600`), never in git. The tests always use `log`, whatever `.env` says;
 - optionally `COINGECKO_API_KEY`: CoinGecko's free Demo key, which you create yourself at coingecko.com/en/developers/dashboard. Without it the same API answers by IP with a lower limit, which our ~1.2 calls a minute stay well under.
 
 **Redis** (Phase 2) must be running (`brew services start redis`). The dev server uses database 1, the tests database 3.
@@ -132,6 +134,22 @@ curl -s -X POST http://127.0.0.1:8016/v1/me/alerts -H "Authorization: Bearer $TO
 curl -s http://127.0.0.1:8016/v1/me/notifications -H "Authorization: Bearer $TOKEN"
 ```
 
+Pushes (Phase 7B): register a device (the apps do this after login), and the next alert that fires is pushed by the **worker**: with `PUSH_PROVIDER=log` you see it in the worker's log as `PUSH (log only) to ...`. Log in with `-H "X-Installation-ID: <the same uuid>"` so that logging out stops the pushes:
+
+```bash
+curl -s -X PUT http://127.0.0.1:8016/v1/me/devices/$(uuidgen) -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"platform": "ANDROID", "pushToken": "a-made-up-token-for-the-log-sender"}'
+```
+
+Does a Firebase key work (a dry run: FCM checks the key and sends nothing), and a real push to a phone (the token from the app's debug log):
+
+```bash
+PUSH_PROVIDER=fcm .venv/bin/python -m scripts.check_fcm
+```
+
+```bash
+PUSH_PROVIDER=fcm .venv/bin/python -m scripts.check_fcm --token <fcm-token>
+```
+
 A chart (Phase 5): the last hour of minutes, then a year of days:
 
 ```bash
@@ -156,6 +174,12 @@ Be a phone on the stream (Phase 4; the protocol is [docs/STREAM_PROTOCOL.md](doc
 
 ```text
 {"type": "subscribe", "coins": ["bitcoin", "solana"], "throttleMs": 1000}
+```
+
+Logged in, also receive your alerts on it (Phase 7B): send your access token, and an alert that fires arrives at once as `{"type": "alert", "notification": {…}}`:
+
+```text
+{"type": "auth", "token": "<access token>"}
 ```
 
 ### Tests
@@ -196,7 +220,7 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
-## API (Phases 1–7A)
+## API (Phases 1–7B)
 
 | Call | Login | What |
 | --- | --- | --- |
@@ -205,11 +229,11 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 | `GET /v1/market/quotes` | no | the live snapshot: `{currency, seq, quotes}`; ETag / 304; `public, max-age=1` (Phase 2). Every quote has `source` and `stale` (Phase 3) |
 | `GET /v1/market/coins/{id}/chart?range=` | no | history (Phase 5): `LIVE` (last hour, 1 min), `1D` (5 min), `7D` (1 h), `1M` (4 h), `1Y` (1 day), `ALL`; closed buckets only, ≤ 366 points, `nextUpdateAt`; ETag / 304, `max-age` ≤ 60 |
 | `GET /v1/fx[?date=YYYY-MM-DD]` | no | the ECB's rates in force that day (Phase 6A): `{"USD": "1", "EUR": "0.93171", …}`, `stale`; ETag / 304, `max-age` 1 h |
-| `GET /v1/ws` (WebSocket) | no | the live stream (Phase 4): `subscribe {coins, throttleMs}` → `snapshot`, then `quotes` at the phone's pace; [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) |
+| `GET /v1/ws` (WebSocket) | no | the live stream (Phase 4): `subscribe {coins, throttleMs}` → `snapshot`, then `quotes` at the phone's pace; `auth {token}` → your `alert`s too (Phase 7B); [docs/STREAM_PROTOCOL.md](docs/STREAM_PROTOCOL.md) |
 | `POST /v1/auth/register` | no | `{name, email, password}` → 201 (`EMAIL_TAKEN`, 10/min per IP) |
-| `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email) |
+| `POST /v1/auth/login` | no | form `username` + `password` → tokens (20/min per IP, 5/min per email); header `X-Installation-ID` ties the login to the app installation (Phase 7B) |
 | `POST /v1/auth/refresh` | no | `{refresh_token}` → a new pair (rotation, reuse detection) |
-| `POST /v1/auth/logout` | no | `{refresh_token}` → 204 |
+| `POST /v1/auth/logout` | no | `{refresh_token}` → 204; removes that installation's device (Phase 7B) |
 | `GET /v1/me` · `PATCH /v1/me` | yes | your account; change your name |
 | `GET /v1/me/watchlist` | yes | your coins in your order (Phase 6A); every change below answers with this list |
 | `PUT /v1/me/watchlist/{id}` · `DELETE …/{id}` | yes | star (201 new / 200 already; `{"position": "TOP"}` optional) · unstar (200 always); `WATCHLIST_FULL` at 200 |
@@ -224,6 +248,7 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 | `GET /v1/me/alerts` · `POST …` | yes | your price alerts (Phase 7A): `PRICE_ABOVE` / `PRICE_BELOW` (`price` + `currency`), `CHANGE_UP` / `CHANGE_DOWN` (`percent`); 201 · 200 a retry · `ALERT_ID_TAKEN`, `ALERTS_FULL` (50) |
 | `GET` · `PATCH` · `DELETE /v1/me/alerts/{id}` | yes | one alert; a new target or `status: ACTIVE` arms it again; `PAUSED`; delete is 204 always |
 | `GET /v1/me/notifications?limit=&cursor=` | yes | what your alerts said, newest first, + `unreadCount`; `POST …/{id}/read`, `POST …/read-all` |
+| `GET /v1/me/devices` · `PUT …/{installationId}` · `DELETE …/{installationId}` | yes | where you're logged in and where alerts are pushed (Phase 7B): `{platform, pushToken, appVersion, osVersion, locale, timeZone}`; idempotent; the token is never echoed |
 | `GET /v1/me/settings` · `PATCH …` | yes | `{currency: USD/EUR/GBP/JPY, appearance: SYSTEM/LIGHT/DARK}`; send only what changed |
 | `GET /health` · `GET /ready` | no | liveness / readiness (503 only when PostgreSQL is down); `redis` and `market` (`live` / `stale` / `unknown`) shown |
 
@@ -250,12 +275,15 @@ app/
       fx.py                    GET /v1/fx: the ECB's rates on a day, public and cacheable (Phase 6A)
       portfolio.py             /v1/me/portfolio: the ledger, the import, positions, history (Phase 6B)
       alerts.py                /v1/me/alerts, /v1/me/notifications (Phase 7A)
+      me.py                    also /v1/me/devices (Phase 7B)
     cursors.py                 opaque keyset cursors (transactions, notifications)
   core/
     middleware.py              request id + log line; which paths are private
     http_cache.py              content ETags, If-None-Match, 304
     redis_client.py            the API's Redis client (short timeouts) + make_redis() for the ingester
     config.py                  settings from .env
+    push.py                    PushMessage, the log sender and FCM (firebase-admin), what an FCM error
+                               means (dead token / retry / refused) (Phase 7B, from RoamReady)
     database.py, exceptions.py, logging.py, rate_limit.py, security.py, clock.py, db_errors.py   (ported)
   domain/
     money.py                   THE money rules: text <-> Decimal, NUMERIC(38, 18), the 28-digit trap,
@@ -296,18 +324,21 @@ app/
     alerts.py                  the alert engine (Phase 7A): every new price -> the book; flush every
                                250 ms, sync every second, reload in pages every 10 minutes
     alert_store.py             its statements: the full load in pages, the sync, ONE statement that
-                               fires alerts and writes their notifications, re-arming
+                               fires alerts and writes their notifications (+ the push outbox), re-arming
+    announcer.py               after each flush: PUBLISH ct:alerts:fired (the stream) + queue the push
+                               job (the worker); failures only counted: the sweeper covers them (Phase 7B)
     __main__.py                standby -> leader -> standby, signals
   stream/                      GET /v1/ws, the live stream to the apps (Phase 4)
     protocol.py                the messages, close codes and parsing rules (pure)
     hub.py                     one Redis subscription + the market in memory per process; fan-out,
                                gaps and resyncs, stale pushed, the drain
     session.py                 one phone: a receiver, a sender (the only writer: pace, heartbeat,
-                               slow consumer, max age), the limits
+                               slow consumer, max age), the limits; `auth` and its expiry (Phase 7B)
   worker/                      the `worker` process: python -m app.worker (arq, Phase 3)
     __init__.py                the jobs and their schedule: catalogue every 5 min, sources every 30 min;
                                candles: partitions daily, sync every 5 min, roll-ups every minute,
-                               sparklines hourly (Phase 5)
+                               sparklines hourly (Phase 5); pushes: a job per flush, the sweeper every
+                               5 s, stale devices daily (Phase 7B)
   models/
     base.py                    Base, naming convention, Money = NUMERIC(38, 18)
     coin.py                    coins (text ids, never deleted, + market_data_at) + quotes_latest (+ seq,
@@ -315,7 +346,9 @@ app/
     candle.py                  candles_1m (partitioned by day), candles_1h, candles_1d, candle_sync (Phase 5)
     account_data.py            watchlist_items, user_settings, fx_rates (Phase 6A)
     portfolio.py               portfolio_transactions (the ledger) + portfolios (lock + version) (Phase 6B)
-    alert.py                   price_alerts (status, armed, version) + notifications (Phase 7A)
+    alert.py                   price_alerts (status, armed, version) + notifications (Phase 7A), which
+                               are also the push outbox: push_state, attempts, next_at (Phase 7B)
+    device.py                  devices: one per app installation, its FCM token (Phase 7B)
     user.py, refresh_token.py, rate_limit.py   (ported)
   schemas/
     common.py                  camel_case (not Pydantic's), DecimalText / DecimalTextIn, UtcDateTime
@@ -323,6 +356,7 @@ app/
     account.py                 the watchlist, settings and FX shapes (Phase 6A)
     portfolio.py               transactions, the import, positions, history (Phase 6B)
     alerts.py                  alerts and notifications (Phase 7A)
+    devices.py                 the device registration (Phase 7B)
     auth.py, errors.py, health.py
   services/
     market_view.py             the API's market: catalogue every 10 s, prices from Redis, built once per batch
@@ -341,6 +375,9 @@ app/
                                provisional rates made final (Phase 6B)
     portfolio_history.py       the value over time: one SQL statement, cached with two versions (Phase 6B)
     alert_service.py           alerts and notifications: the API writes, the ingester watches (Phase 7A)
+    device_service.py          devices: register (the token moves), list, remove, stale (Phase 7B)
+    push_delivery.py           the outbox: claim (a lease), push, record every outcome in one statement,
+                               expire, give up; summaries (Phase 7B)
     auth_service.py, me_service.py   (ported)
   repositories/                users and refresh tokens (ported)
 alembic/                       migrations (async env)
@@ -355,6 +392,10 @@ scripts/
   live_portfolio.py            Phase 6B: the portfolio over real HTTP at live prices (the demo account)
   measure_alerts.py            Phase 7A: 100,000 alerts: the book per price, the statements, latency
   live_alerts.py               Phase 7A: alerts against the real market (the demo account)
+  measure_push.py              Phase 7B: the outbox next to 1,000,000 rows, delivery cost, price -> push
+  live_push.py                 Phase 7B: the three processes at live prices: stream and push latency,
+                               the summary, logout (the demo account)
+  check_fcm.py                 Phase 7B: does the Firebase key work (dry run, or one real push)
 tests/
   conftest.py                  test database + Redis 3, frozen clock, clients, `market`, `make_lock`
   fixtures/contract/           the example bodies the apps will decode (7A)
@@ -373,6 +414,10 @@ tests/
   test_portfolio.py            Phase 6B: retries, the race, currencies, provisional rates, import, history
   test_alert_book.py           Phase 7A, pure: the ladders, hysteresis, versions, Hypothesis vs brute force
   test_alerts.py               Phase 7A: the API, and the engine: once, races, stale / seed prices, euros
+  test_devices.py              Phase 7B: the device rules, login takes a phone over, logout, stale
+  test_push.py                 Phase 7B: the outbox: summaries, dead tokens, retries, leases, expiry,
+                               two sweepers, a late worker; a price to a push through the engine
+  test_stream_alerts.py        Phase 7B: auth, alerts only to their owner, sign out, expiry (real uvicorn)
   test_stream_protocol.py, test_stream_hub.py
   test_stream_live.py          a real uvicorn + real WebSocket clients: pace, gaps, Redis blips,
                                a slow consumer, the drain, the 7 stream contract fixtures
@@ -405,6 +450,14 @@ docs/
         worker:  CoinGecko /coins/markets -> coins            (every 5 min)
                  Coinbase /products       -> coin_sources     (every 30 min, and after a rename)
                  the leader re-reads both every 60 s and rebuilds its feeds if they changed
+
+   Price alerts (Phases 7A + 7B), from a fresh price to the phone:
+
+        leader: price -> AlertBook (3.5 µs) -> every 250 ms ONE statement: alerts fired +
+                notifications written (push_state PENDING)
+          |-- PUBLISH ct:alerts:fired --> api ×N hubs --> that person's signed-in sockets: `alert`
+          '-- arq push_alerts_job(ids) --> worker: claim -> FCM -> SENT / SKIPPED / retry / FAILED
+                                           sweeper every 5 s: whatever the job missed
 ```
 
 ---
@@ -521,6 +574,17 @@ Measured (dev server, a client on the same Mac, warm):
 - **Prices in the alert's own currency** at today's rate (Phase 6A's rates, refreshed every minute in the leader).
 - **The full reload goes in pages of 5,000** on an index in page order: the leader's one connection is never held for long (the lock check gives up after 2 s).
 
+**Phase 7B: the alert reaches the phone**
+- **The notification row is the outbox.** The firing statement writes it `PENDING`, so "fired" and "will be pushed" commit together: no firing is ever lost to a crash between two writes, and there's no second table to keep in step.
+- **A fast path and a safety net:** after each flush the ingester queues a push job with the new ids (median price → FCM called 214 ms, measured); a sweeper every 5 s takes any row still `PENDING` whose time came (lost message, Redis down, a worker killed mid-send). The announcement is a hint; the row is the truth.
+- **Claims are leases:** `SENDING` until `push_next_at` (60 s). A dead worker's rows go again after it (at least once; the collapse key makes the phone show it once). A late worker can't overwrite what someone else recorded: the record is `WHERE push_state = 'SENDING'`.
+- **No transaction stays open while FCM answers:** claim and commit, call FCM, then record every outcome in ONE statement (`unnest`), so 2,000 rows are one round trip.
+- **Several alerts in one delivery are one push** ("4 price alerts"), so a crash buzzes the phone once.
+- **Old news isn't pushed:** a notification not delivered within 10 minutes is `EXPIRED` (it's still in the list); after 5 attempts `FAILED`.
+- **Devices are app installations,** keyed by an id the app makes. One person per installation: logging in takes it over (older sessions on it revoked, someone else's device row deleted), so a shared phone never shows the previous person's alerts. Logout deletes the device. One installation per token.
+- **The stream signs in with `auth`, optional and any time,** checked once (a JWT and the account). The connection signs itself out when the token expires (`auth_expired`): a socket can't outlive its permission.
+- **Alerts on the stream are never conflated:** quotes are a state (only the latest matters), alerts are events (each one counts).
+
 ---
 
 ## Exercises
@@ -619,3 +683,13 @@ Measured (dev server, a client on the same Mac, warm):
 71. Delete an alert while the ingester runs. Why does the ingester still hold it, and when does it let go? (Two answers.)
 72. Set `LOAD_PAGE_SIZE` to 100,000 and run `scripts/measure_alerts.py`. How long is the leader's connection held? At how many alerts would the lock check (2 s) fail?
 73. Change the partial index `ix_price_alerts_active` back to `coin_id` and `EXPLAIN` one page of the full load (without `ANALYZE` first). What does PostgreSQL do for each page?
+
+**Phase 7B**
+
+74. Run the API, the ingester and the worker, register a device with a made-up token, and make an alert that's already met. Find the push in the worker's log and the row's `push_state`, `push_attempts` and `push_note` in psql. Now stop the worker, make another one, wait 15 s, start the worker: what happens, and which job pushed it?
+75. Stop Redis while the ingester runs and an alert fires. Is the alert lost? Read `AlertAnnouncer.announce` and say who pushes it, and roughly when.
+76. In `RECORD_SQL`, remove `AND n.push_state = 'SENDING'`. Which test fails, and what would a person see?
+77. Make four alerts that are all met (four coins), so they fire in the same flush. What does the push say? Why `collapse_key = alerts-<newest id>` and not `alert-<alertId>` for it?
+78. Log in on one "phone" (an installation id) as Sara and register the device, then log in as Omar with the same installation id. What happened to Sara's refresh token and her device row, and why is that the right thing on a shared phone?
+79. Drop `ix_notifications_push_due` and run `scripts/measure_push.py --history 1000000`. What does each sweep (every 5 s, forever) cost now, and why does a partial index on a column that's NULL for almost every row stay tiny?
+80. Connect to the stream, send `auth` with a token made by `create_access_token(user_id, timedelta(seconds=5))`, and wait. Which message comes, and why is the deadline kept in the event loop's clock instead of `time.time()`?

@@ -4,6 +4,7 @@ THE ALERT ENGINE, inside the leading ingester (Phase 7A).
     every accepted price ──> on_quote() ──> AlertBook.check()   in memory, microseconds
                                               │ fired / re-armed: PENDING
     every 250 ms  step() ──> flush()  ──> ONE statement per kind (app/ingester/alert_store.py)
+                                      ──> announce: Redis -> the worker's push, the stream (Phase 7B)
                          ──> sync()   every 1 s: what the API changed (new, edited, paused)
                          ──> rates    every 60 s: today's FX rates
                          ──> reload   every 10 min: the whole book again, in pages (a backstop)
@@ -57,6 +58,7 @@ from decimal import Decimal
 from app.domain.alert_book import AlertBook, Crossings, Firing, WatchedAlert
 from app.domain.alert_messages import alert_message
 from app.ingester.alert_store import FireRequest, fire, load_alert_pages, load_changed_alerts, load_rates, rearm
+from app.ingester.announcer import AlertAnnouncer, FiredNotification
 from app.ingester.leader import LeaderLock
 from app.market.freshness import is_stale
 from app.market.state import LiveQuote, MarketState
@@ -85,8 +87,13 @@ class AlertWatcher:
         sync_seconds: float = 1.0,
         rates_seconds: float = 60.0,
         reload_seconds: float = 600.0,
+        announcer: AlertAnnouncer | None = None,
+        push_sweep_after_seconds: float = 5.0,
     ):
         self.lock = lock
+        # Phase 7B: told after every flush that fired something (None: tests of 7A).
+        self.announcer = announcer
+        self.push_sweep_after = timedelta(seconds=push_sweep_after_seconds)
         self.now = now
         self.sync_seconds = sync_seconds
         self.rates_seconds = rates_seconds
@@ -210,10 +217,15 @@ class AlertWatcher:
         """Write the pending firings and re-armings. Returns (fired, armed again)."""
         fired = 0
         armed = 0
+        announced: list[FiredNotification] = []
         while len(self._fired) > 0:
             chunk = self._fired[:FIRE_CHUNK]
             del self._fired[:FIRE_CHUNK]
-            fired = fired + await self._fire(chunk)
+            fired = fired + await self._fire(chunk, announced)
+        if len(announced) > 0 and self.announcer is not None:
+            # After the commit (each statement commits on its own): the worker
+            # and the stream can only be told about rows that exist.
+            await self.announcer.announce(announced)
         if len(self._rearmed) > 0:
             pending = self._rearmed
             self._rearmed = []
@@ -228,7 +240,7 @@ class AlertWatcher:
             self.rearmed = self.rearmed + armed
         return fired, armed
 
-    async def _fire(self, chunk: list[tuple[Firing, LiveQuote]]) -> int:
+    async def _fire(self, chunk: list[tuple[Firing, LiveQuote]], announced: list[FiredNotification]) -> int:
         requests = []
         for firing, quote in chunk:
             title, body, data = alert_message(firing, quote.price, quote.change_24h_pct)
@@ -243,7 +255,8 @@ class AlertWatcher:
                     quoted_at=quote.quoted_at,
                 )
             )
-        done = await fire(self.lock, requests, self.now())
+        now = self.now()
+        done = await fire(self.lock, requests, now, self.push_sweep_after)
         count = 0
         for request in requests:
             alert = request.alert
@@ -255,6 +268,19 @@ class AlertWatcher:
                 continue
             new_version, new_status = outcome
             self.book.put(replace(alert, version=new_version, status=new_status, armed=False))
+            announced.append(
+                FiredNotification(
+                    id=request.notification_id,
+                    user_id=alert.user_id,
+                    alert_id=alert.id,
+                    coin_id=alert.coin_id,
+                    title=request.title,
+                    body=request.body,
+                    data=request.data,
+                    quoted_at=request.quoted_at,
+                    created_at=now,
+                )
+            )
             count = count + 1
         self.fired = self.fired + count
         return count
