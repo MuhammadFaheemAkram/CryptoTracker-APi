@@ -101,7 +101,8 @@
 
 - **Android 7A committed** (`98ee765`, 2026-12-16): Retrofit behind `MarketApiService`, real charts and FX, "Sign in to sync", the watchlist, ledger and settings synced (Room as the offline source of truth, a merge at the first sign-in), holdings migrated to transactions (Room 2 → 3) with Buy / Sell / Transfer in. FIFO agrees with this repo's on 312 exported ledgers (`scripts/export_ledger_vectors.py`).
   - **Changed in Android 7A:** quotes are **polled** from `/v1/market/quotes` instead of a simulated walk on real prices (only real prices are shown; 7B swaps in the stream). `POST /v1/me/portfolio/import` is not used: a guest's ledger can hold sales, so each transaction is uploaded with its own id through the idempotent create.
-- Next: Android 7B (the stream, FCM alerts), then iOS 7A/7B.
+- **Android 7B committed** (`9133711`, 2026-12-19): the stream behind the same `StateFlow` (`throttleMs` = the interval, Paused unsubscribes, background disconnects, `retryMs` / jittered backoff / heartbeat silence, the poll as fallback), a Live / Reconnecting / Delayed chip, price alerts and notifications, FCM push via `PUT /v1/me/devices`. Live check passed for the stream (socket counted by `ct_stream_connections`, reconnect across a restart of both replicas); real FCM pushes checked on the emulator signed in as demo (background notification, tap → Coin Detail warm and after process death, foreground deduped against the stream; a reinstall's dead token came back NotRegistered and the device token was cleared).
+- Next: iOS 7A/7B.
 
 ---
 
