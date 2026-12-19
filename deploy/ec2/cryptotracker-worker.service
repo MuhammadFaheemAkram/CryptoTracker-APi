@@ -1,0 +1,52 @@
+# ---------------------------------------------------------------------------
+# systemd unit: CryptoTracker worker (arq): catalogue, candles, exchange rates, pushes
+# Installed to /etc/systemd/system/ by deploy/ec2/setup_server.sh.
+#
+# The arq worker: the same code and settings as the API, its own process.
+# The coin catalogue from CoinGecko (every 5 min), which coins Coinbase
+# trades (every 30 min), candles (Coinbase's minutes every 5 min, roll-ups
+# every minute, the first run loads the history), sparklines, the ECB's
+# exchange rates (hourly) and alert pushes through FCM (with a sweeper every
+# 5 s). Most jobs also run at start. systemd waits 20 s before it kills
+# anything (docker-compose.yml's stop_grace_period).
+#
+#   sudo systemctl status cryptotracker-worker      is it running?
+#   sudo systemctl restart cryptotracker-worker     restart (deploy.sh does this)
+#   sudo journalctl -u cryptotracker-worker -f      follow the logs
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=CryptoTracker worker (arq): catalogue, candles, exchange rates, pushes
+# Start only once the network is up (the API connects to Neon) and Redis.
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+# Least privilege: a dedicated user with no login and no sudo, never root.
+User=cryptotracker
+Group=cryptotracker
+WorkingDirectory=/opt/cryptotracker/cryptotracker-api
+
+# SECRETS and app settings live outside the code, in a file only root and
+# the cryptotracker group can read. See cryptotracker.env.example.
+EnvironmentFile=/etc/cryptotracker/cryptotracker.env
+
+# PATH: so the commands come from the project's virtual environment.
+Environment=PATH=/opt/cryptotracker/cryptotracker-api/.venv/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/opt/cryptotracker/cryptotracker-api/.venv/bin/python -m app.worker
+
+# Crashed? Start again after 3 s. (A clean `systemctl stop` is not a crash.)
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Hardening: even if someone found a bug that lets them run code inside the
+# app, they couldn't gain privileges, write to the system or read /home.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

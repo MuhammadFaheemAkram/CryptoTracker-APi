@@ -1,0 +1,59 @@
+# ---------------------------------------------------------------------------
+# systemd unit: CryptoTracker API (FastAPI)
+# Installed to /etc/systemd/system/ by deploy/ec2/setup_server.sh.
+#
+# One Uvicorn process (Docker ran 2 replicas behind its own nginx; a small
+# instance shared by several APIs doesn't have the memory).
+#   --root-path /cryptotracker     Nginx serves us at https://<domain>/cryptotracker/
+#   --proxy-headers                trust X-Forwarded-For from Nginx (127.0.0.1),
+#                                  so rate limits count the real client IP
+#   --timeout-graceful-shutdown 15 on a restart, tell every phone on the stream
+#                                  to reconnect (spread over STREAM_DRAIN_SECONDS)
+#                                  and finish requests in flight; systemd waits
+#                                  25 s (docker-compose.yml's stop_grace_period)
+#   --timeout-keep-alive 75        same as the Docker image
+#
+#   sudo systemctl status cryptotracker-api      is it running?
+#   sudo systemctl restart cryptotracker-api     restart (deploy.sh does this)
+#   sudo journalctl -u cryptotracker-api -f      follow the logs
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=CryptoTracker API (FastAPI)
+# Start only once the network is up (the API connects to Neon) and Redis.
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+# Least privilege: a dedicated user with no login and no sudo, never root.
+User=cryptotracker
+Group=cryptotracker
+WorkingDirectory=/opt/cryptotracker/cryptotracker-api
+
+# SECRETS and app settings live outside the code, in a file only root and
+# the cryptotracker group can read. See cryptotracker.env.example.
+EnvironmentFile=/etc/cryptotracker/cryptotracker.env
+
+# PATH: so the commands come from the project's virtual environment.
+Environment=PATH=/opt/cryptotracker/cryptotracker-api/.venv/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/opt/cryptotracker/cryptotracker-api/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8016 --root-path /cryptotracker --proxy-headers --timeout-graceful-shutdown 15 --timeout-keep-alive 75
+
+# Crashed? Start again after 3 s. (A clean `systemctl stop` is not a crash.)
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+# Every phone with the app open holds one WebSocket (/v1/ws), and each one
+# is an open file. systemd's default (1,024) would cap them far below the
+# app's own STREAM_MAX_CONNECTIONS; Docker ran with 65,536.
+LimitNOFILE=65536
+
+# Hardening: even if someone found a bug that lets them run code inside the
+# app, they couldn't gain privileges, write to the system or read /home.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

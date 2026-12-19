@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------------
+# systemd unit: CryptoTracker ingester: the live market (Coinbase + CoinGecko), alerts
+# Installed to /etc/systemd/system/ by deploy/ec2/setup_server.sh.
+#
+# The ingester: the ONE process that moves the market. It takes a PostgreSQL
+# advisory lock (only one leader; that's why DATABASE_URL must be Neon's
+# DIRECT host, never "-pooler"), reads Coinbase's public WebSocket and polls
+# CoinGecko, puts the prices in Redis every 250 ms (the API streams them to
+# the phones from there), saves them to PostgreSQL every 5 s, writes minute
+# candles and fires price alerts. Docker ran a second one as a hot standby;
+# here systemd restarts it instead (a few seconds without new prices; the
+# API serves the last ones, marked stale after a minute).
+# SIGTERM: it hands the market over cleanly; systemd waits 15 s.
+#
+#   sudo systemctl status cryptotracker-ingester      is it running?
+#   sudo systemctl restart cryptotracker-ingester     restart (deploy.sh does this)
+#   sudo journalctl -u cryptotracker-ingester -f      follow the logs
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=CryptoTracker ingester: the live market (Coinbase + CoinGecko), alerts
+# Start only once the network is up (the API connects to Neon) and Redis.
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+# Least privilege: a dedicated user with no login and no sudo, never root.
+User=cryptotracker
+Group=cryptotracker
+WorkingDirectory=/opt/cryptotracker/cryptotracker-api
+
+# SECRETS and app settings live outside the code, in a file only root and
+# the cryptotracker group can read. See cryptotracker.env.example.
+EnvironmentFile=/etc/cryptotracker/cryptotracker.env
+
+# PATH: so the commands come from the project's virtual environment.
+Environment=PATH=/opt/cryptotracker/cryptotracker-api/.venv/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/opt/cryptotracker/cryptotracker-api/.venv/bin/python -m app.ingester
+
+# Crashed? Start again after 3 s. (A clean `systemctl stop` is not a crash.)
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Hardening: even if someone found a bug that lets them run code inside the
+# app, they couldn't gain privileges, write to the system or read /home.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

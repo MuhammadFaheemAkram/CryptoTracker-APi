@@ -301,6 +301,18 @@ UPDATE_CONTRACT=1 .venv/bin/python -m pytest tests/test_contract.py
 
 ---
 
+## Deployment (AWS EC2)
+
+Runs on the same EC2 instance as SpendWise and the other APIs: one Nginx site with HTTPS, one path per API. This API lives at **`https://<domain>/cryptotracker/`** (the stream at `wss://<domain>/cryptotracker/v1/ws`), as three systemd services: `cryptotracker-api` on `127.0.0.1:8016`, `cryptotracker-ingester` (the live market) and `cryptotracker-worker`, with the server's own Redis and a Neon database. Live prices need no key (Coinbase's public feed, CoinGecko, the ECB's rates); a free CoinGecko Demo key is recommended and a Firebase key is optional (pushes). One-time setup is `deploy/ec2/setup_server.sh`; after that every deploy (migrations included) is one command from your Mac:
+
+```bash
+ssh spendwise-ec2 'sudo bash /opt/cryptotracker/cryptotracker-api/deploy/ec2/deploy.sh'
+```
+
+Steps, the keys and outside services, the Neon URL change for asyncpg, the WebSocket behind Nginx and push notifications: **[docs/DEPLOY_EC2.md](docs/DEPLOY_EC2.md)**.
+
+---
+
 ## API (Phases 1–7B)
 
 | Call | Login | What |
@@ -526,6 +538,8 @@ deploy/
   nginx/nginx.conf             the front door: REST upstream + the stream's own (least_conn, max_fails=0)
   prometheus/prometheus.yml    every replica of every process, every 5 s
   prometheus/alerts.yml        the 15 rules: no leader, feed lag, stale market, phones behind, pushes...
+  ec2/                         AWS EC2: setup_server.sh, deploy.sh, run.sh, systemd units (API, ingester,
+                               worker), Nginx files, secrets template
 docs/
   ROADMAP.md, API_CONTRACT.md, PHASE_N_SUMMARY.md, LEARNING_NOTES.md
 ```
