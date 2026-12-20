@@ -27,9 +27,14 @@ if [ "$#" -eq 0 ]; then
     exit 1
 fi
 
-# "scripts.create_admin" (a module name) means "python -m scripts.create_admin".
+# "scripts.create_admin" (a module name) means "python -m scripts.create_admin",
+# with the project's own Python. systemd-run looks a bare command name up in
+# ITS OWN path, not in --setenv=PATH below, so a command from the virtual
+# environment ("python", "alembic") is given with its full path.
 if [[ "$1" != */* && "$1" == *.* && "$1" != *.py ]]; then
-    set -- python -m "$@"
+    set -- "$APP_DIR/.venv/bin/python" -m "$@"
+elif [[ "$1" != */* && -x "$APP_DIR/.venv/bin/$1" ]]; then
+    set -- "$APP_DIR/.venv/bin/$1" "${@:2}"
 fi
 
 # Same user, folder, settings and sandbox-free environment as the service,
